@@ -20,6 +20,19 @@ This is the reference implementation for the KR 2026 paper
 the first planning-based probabilistic framework for hierarchical goal
 recognition over HTNs.
 
+## Quick start
+
+```bash
+git clone https://github.com/chen-yuan-zhang/probabilistic_hgr.git
+cd probabilistic_hgr
+./build.sh                       # builds everything into the repo root
+
+./compute_posterior.sh     benchmarks/kitchen-100/00-domain/domain_explicit_hypotheses.hddl     benchmarks/kitchen-100/01-problems/p-0003-kitchen.hddl     benchmarks/kitchen-100/02-solutions/p-0003-kitchen.txt     3 1
+```
+
+Linux x86-64, CMake ≥ 3.16 and a C++17 compiler. The PANDA planning binaries
+are shipped, so nothing else needs installing.
+
 ## Approach
 
 ### Three-stage generative likelihood
@@ -100,23 +113,36 @@ The C++ estimators in this repository are:
 
 They share the HTN model code in `htnModel/` and `utils/`.
 
-**Everything, including the `pandaPIpgrRepairVerify` encoder, builds with CMake:**
+**One command builds everything**, the `pandaPIpgrRepairVerify` encoder
+included, and installs the binaries into the repository root where the pipeline
+scripts expect them:
+
+```bash
+./build.sh
+```
+
+```
+./build.sh --clean      wipe the build directory first
+./build.sh -j 8         set parallelism (default: all cores)
+./build.sh --debug      build with CMAKE_BUILD_TYPE=Debug
+```
+
+`build.sh` is a thin wrapper over CMake, so the underlying build is equally
+available directly:
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ```
 
-Or, for just the four estimators and no CMake:
+CMake leaves the binaries in `build/`; only `build.sh` copies them to the root.
+Needs CMake ≥ 3.16 and a C++17 compiler; verified with g++ 11.4 and CMake 3.22
+on Ubuntu 22.04 x86-64.
 
-```bash
-./build.sh
-```
-
-Both verified with g++ 11.4 on Ubuntu 22.04 x86-64; `build.sh` respects `CXX`
-and `CXXFLAGS`. Note that CMake writes the binaries into `build/`, whereas the
-pipeline scripts expect them in the repository root — copy them across, or use
-`build.sh`, which builds in place.
+Note that `pandaPIpgrRepairVerify` is *tracked* in this repository, so building
+replaces it with your own binary and it will show as modified. That is expected —
+`build.sh` says so when it happens, and `git checkout -- pandaPIpgrRepairVerify`
+restores the shipped one.
 
 ### Provenance
 
@@ -193,8 +219,8 @@ traces from the full solutions.
 
 ```
 compute_*.cpp / *.sh      estimators and pipeline drivers
-CMakeLists.txt            builds everything, encoder included
-build.sh                  builds just the four estimators
+build.sh                  one-step build (wraps CMake, installs to root)
+CMakeLists.txt            build definition for all five binaries
 main.cpp                  pandaPIpgrRepairVerify entry point (upstream)
 pandaPI* / pplanner       prebuilt PANDA toolchain (Linux x86-64)
 htnModel/                 HTN model and progression network
