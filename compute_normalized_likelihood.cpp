@@ -24,6 +24,7 @@
 #include <unordered_set>
 #include <algorithm>
 #include <cmath>
+#include <climits>
 #include <iomanip>
 #include "htnModel/Model.h"
 
@@ -220,16 +221,17 @@ map<int, vector<int>> getMethodsPerTask(Model* htn) {
 // STAGE I: NETWORK DECOMPOSITION PROBABILITY P(N | N^g)
 // ============================================================================
 
-double computeStage1Probability(const map<string, int>& taskMethodCounts, bool verbose = true) {
+// Returns log P(N | N^g); linear-space value only used for display
+double computeStage1LogProbability(const map<string, int>& taskMethodCounts, bool verbose = true) {
     double logProb = 0.0;
     int numCompoundTasks = 0;
-    
+
     if (verbose) {
         cout << "\n=== STAGE I: Network Decomposition ===" << endl;
         cout << "Using uniform method selection: P(m|X) = 1/|M(X)|" << endl;
         cout << endl;
     }
-    
+
     for (const auto& entry : taskMethodCounts) {
         string taskName = entry.first;
         int numMethods = entry.second;
@@ -238,26 +240,24 @@ double computeStage1Probability(const map<string, int>& taskMethodCounts, bool v
             continue;
         }
         prob = 1.0 / numMethods;
-        
+
         if (verbose) {
             cout << "  Task: " << taskName
-                 << " | |M(X)| = " << numMethods 
+                 << " | |M(X)| = " << numMethods
                  << " | P(m|X) = " << prob << endl;
         }
-        
+
         logProb += log(prob);
         numCompoundTasks++;
     }
-    
-    double stage1_prob = exp(logProb);
-    
+
     if (verbose) {
         cout << "\nCompound tasks with methods: " << numCompoundTasks << endl;
         cout << "log P(N | N^g) = " << logProb << endl;
-        cout << "P(N | N^g) = " << stage1_prob << endl;
+        cout << "P(N | N^g) = " << exp(logProb) << endl;
     }
-    
-    return stage1_prob;
+
+    return logProb;
 }
 
 // ============================================================================
@@ -287,7 +287,7 @@ set<pair<int,int>> extractOrderingConstraints(Model* htn, const set<int>* method
     while (changed) {
         changed = false;
         set<pair<int,int>> newPairs;
-        
+
         for (const auto& p1 : orderings) {
             for (const auto& p2 : orderings) {
                 if (p1.second == p2.first) {
@@ -299,92 +299,242 @@ set<pair<int,int>> extractOrderingConstraints(Model* htn, const set<int>* method
                 }
             }
         }
-        
+
         for (const auto& p : newPairs) {
             orderings.insert(p);
         }
     }
-    
-    return orderings;
+
+    // Constraints are keyed by ground task ID, so a method containing the same
+    // action twice (e.g. roast trout < turn trout < roast trout) aliases both
+    // occurrences into one node, producing self-loops and symmetric pairs after
+    // the closure. Those are artifacts, not real constraints: drop them, or the
+    // availability check blocks both actions forever.
+    set<pair<int,int>> cleaned;
+    int dropped = 0;
+    for (const auto& p : orderings) {
+        if (p.first == p.second) { dropped++; continue; }
+        if (orderings.count({p.second, p.first})) { dropped++; continue; }
+        cleaned.insert(p);
+    }
+    if (dropped > 0) {
+        cerr << "WARNING: dropped " << dropped
+             << " self/symmetric ordering pairs caused by duplicate actions within a method" << endl;
+    }
+
+    return cleaned;
 }
 
-double computeStage2Probability(Model* htn, const vector<int>& plan,
-                                const set<pair<int,int>>& orderingConstraints,
-                                bool verbose = true) {
-    
+// Distinct action types that are applicable and have no unexecuted predecessor
+set<int> computeAvailableSet(Model* htn, const map<int,int>& remaining,
+                             const unordered_set<int>& state,
+                             const set<pair<int,int>>& orderingConstraints) {
+    set<int> available;
+    for (const auto& rem : remaining) {
+        int taskId = rem.first;
+        if (rem.second <= 0) continue;
+
+        bool hasUnexecutedPredecessor = false;
+        for (const auto& ord : orderingConstraints) {
+            if (ord.second == taskId && ord.first != taskId) {
+                auto it = remaining.find(ord.first);
+                if (it != remaining.end() && it->second > 0) {
+                    hasUnexecutedPredecessor = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasUnexecutedPredecessor && isApplicable(htn, state, taskId)) {
+            available.insert(taskId);
+        }
+    }
+    return available;
+}
+
+// Greedy approximation of the MOST PROBABLE linearization of a task network:
+// same action multiset and ordering constraints as the given plan, but at each
+// step the executed action is chosen (1-step lookahead) to keep the next
+// available set as small as possible. The planner's baseline plan is an
+// arbitrary cost-optimal linearization, which for long plans is often among
+// the LEAST probable executions — using it as the denominator argmax proxy
+// produced likelihood ratios > 1 and spurious superset wins at high obs.
+double computeGreedyMaxProbLogProbability(Model* htn, const vector<int>& plan,
+                                          const set<pair<int,int>>& orderingConstraints,
+                                          const string& label,
+                                          bool verbose = true) {
+    unordered_set<int> currentState;
+    for (int i = 0; i < htn->s0Size; i++) {
+        currentState.insert(htn->s0List[i]);
+    }
+
+    map<int,int> remaining;
+    for (int taskId : plan) {
+        if (taskId >= 0 && taskId < htn->numActions) {
+            remaining[taskId]++;
+        }
+    }
+
+    double logProb = 0.0;
+    size_t steps = plan.size();
+    int emptyAvailableSteps = 0;
+
+    for (size_t t = 0; t < steps; t++) {
+        set<int> available = computeAvailableSet(htn, remaining, currentState, orderingConstraints);
+
+        int applicableCount = available.size();
+        int chosen = -1;
+
+        if (applicableCount == 0) {
+            emptyAvailableSteps++;
+            applicableCount = 1;
+            // deadlocked by constraint noise: force any remaining action
+            for (const auto& rem : remaining) {
+                if (rem.second > 0) { chosen = rem.first; break; }
+            }
+            if (chosen < 0) break; // nothing left at all
+        } else {
+            // 1-step lookahead: pick the available action minimizing the next
+            // available-set size (ties: smaller action id, for determinism)
+            int bestNext = INT_MAX;
+            for (int a : available) {
+                unordered_set<int> nextState = currentState;
+                applyAction(htn, nextState, a);
+                map<int,int>& rem = remaining;
+                rem[a]--;
+                int nextSize = (int)computeAvailableSet(htn, rem, nextState, orderingConstraints).size();
+                rem[a]++;
+                if (nextSize < bestNext) {
+                    bestNext = nextSize;
+                    chosen = a;
+                }
+            }
+        }
+
+        logProb += log(1.0 / applicableCount);
+        applyAction(htn, currentState, chosen);
+        auto it = remaining.find(chosen);
+        if (it != remaining.end() && it->second > 0) {
+            it->second--;
+        }
+    }
+
+    if (emptyAvailableSteps > 0) {
+        cerr << "WARNING [" << label << "]: " << emptyAvailableSteps << "/" << steps
+             << " greedy steps had an empty available set; forced arbitrary choices" << endl;
+    }
+
     if (verbose) {
-        cout << "\n=== STAGE II: Executable Linearization ===" << endl;
+        cout << "\n=== Greedy max-probability linearization (" << label << ") ===" << endl;
+        cout << "log P(π_greedy | N, s_0) = " << scientific << logProb << " nats" << endl;
+    }
+
+    return logProb;
+}
+
+// Returns log P(π | N, s_0)
+double computeStage2LogProbability(Model* htn, const vector<int>& plan,
+                                const set<pair<int,int>>& orderingConstraints,
+                                const string& label,
+                                bool verbose = true) {
+
+    if (verbose) {
+        cout << "\n=== STAGE II: Executable Linearization (" << label << ") ===" << endl;
         cout << "Computing available sets based on ordering constraints" << endl;
         cout << "Ordering constraints: " << orderingConstraints.size() << endl;
         cout << endl;
     }
-    
+
     // Initialize state from s0
     unordered_set<int> currentState;
     for (int i = 0; i < htn->s0Size; i++) {
         currentState.insert(htn->s0List[i]);
     }
-    
-    set<int> executed;
-    set<int> remaining;
+
+    // Plans repeat ground actions (within a method or across dishes), so track
+    // remaining occurrence counts instead of a set — a set would erase an action
+    // after its first occurrence and mis-count every later available set.
+    map<int,int> remaining;
     for (int taskId : plan) {
         if (taskId >= 0 && taskId < htn->numActions) {
-            remaining.insert(taskId);
+            remaining[taskId]++;
         }
     }
-    
+
     double logProb = 0.0;
-    
+    int emptyAvailableSteps = 0;
+    int selectedNotAvailableSteps = 0;
+
     for (size_t t = 0; t < plan.size(); t++) {
         int selectedAction = plan[t];
-        
-        // Find available actions at this step
+
+        // Find available actions at this step (distinct remaining action types)
         set<int> availableActions;
-        
-        for (int taskId : remaining) {
+
+        for (const auto& rem : remaining) {
+            int taskId = rem.first;
+            if (rem.second <= 0) continue;
+
             // Check 1: Minimal w.r.t. partial order (no unexecuted predecessors)
             bool hasUnexecutedPredecessor = false;
             for (const auto& ord : orderingConstraints) {
-                if (ord.second == taskId && remaining.find(ord.first) != remaining.end()) {
-                    hasUnexecutedPredecessor = true;
-                    break;
+                if (ord.second == taskId && ord.first != taskId) {
+                    auto it = remaining.find(ord.first);
+                    if (it != remaining.end() && it->second > 0) {
+                        hasUnexecutedPredecessor = true;
+                        break;
+                    }
                 }
             }
-            
+
             // Check 2: Applicable in current state
             bool applicable = isApplicable(htn, currentState, taskId);
-            
+
             if (!hasUnexecutedPredecessor && applicable) {
                 availableActions.insert(taskId);
             }
         }
-        
+
         int applicableCount = availableActions.size();
-        if (applicableCount == 0) applicableCount = 1; // Avoid division by zero
-        
+        if (applicableCount == 0) {
+            emptyAvailableSteps++;
+            applicableCount = 1; // forced choice; counted and reported below
+        } else if (availableActions.find(selectedAction) == availableActions.end()) {
+            selectedNotAvailableSteps++;
+        }
+
         double stepProb = 1.0 / applicableCount;
         logProb += log(stepProb);
-        
+
         if (verbose) {
-            cout << "  Step " << (t+1) << ": " << htn->taskNames[selectedAction] 
-                 << " | |A_" << (t+1) << "| = " << applicableCount 
+            cout << "  Step " << (t+1) << ": " << htn->taskNames[selectedAction]
+                 << " | |A_" << (t+1) << "| = " << applicableCount
                  << " | P = " << scientific << stepProb << endl;
         }
-        
+
         // Execute the action
         applyAction(htn, currentState, selectedAction);
-        remaining.erase(selectedAction);
-        executed.insert(selectedAction);
+        auto it = remaining.find(selectedAction);
+        if (it != remaining.end() && it->second > 0) {
+            it->second--;
+        }
     }
-    
-    double stage2_prob = exp(logProb);
-    
+
+    if (emptyAvailableSteps > 0) {
+        cerr << "WARNING [" << label << "]: " << emptyAvailableSteps << "/" << plan.size()
+             << " steps had an empty available set (ordering or state mismatch); treated as forced choices" << endl;
+    }
+    if (selectedNotAvailableSteps > 0) {
+        cerr << "WARNING [" << label << "]: " << selectedNotAvailableSteps << "/" << plan.size()
+             << " executed actions were not in the computed available set (model mismatch)" << endl;
+    }
+
     if (verbose) {
         cout << "\nlog P(π | N, s_0) = " << scientific << logProb << " nats" << endl;
-        cout << "P(π | N, s_0) = " << scientific << stage2_prob << endl;
+        cout << "P(π | N, s_0) = " << scientific << exp(logProb) << endl;
     }
-    
-    return stage2_prob;
+
+    return logProb;
 }
 
 // ============================================================================
@@ -439,33 +589,34 @@ double alignmentLikelihoodPartialObs(const vector<int>& observations,
     return dp[m][n];
 }
 
-double computeStage3Probability(const vector<int>& observations, 
+// Returns log P(ô | π); -infinity when the observations cannot be generated
+double computeStage3LogProbability(const vector<int>& observations,
                                const vector<int>& plan,
                                bool fullObservability,
                                double pDet,
                                Model* htn,
                                bool verbose = true) {
-    
+
     if (verbose) {
         cout << "\n=== STAGE III: Observation Generation ===" << endl;
         cout << "Observations: " << observations.size() << " actions" << endl;
         cout << "Plan: " << plan.size() << " actions" << endl;
         cout << "Full observability: " << (fullObservability ? "yes" : "no") << endl;
     }
-    
+
     if (fullObservability) {
         double progress = progressPrior(observations.size(), plan.size());
         vector<int> planPrefix(plan.begin(), plan.begin() + min(observations.size(), plan.size()));
         double alignment = alignmentLikelihoodFullObs(observations, planPrefix);
         double prob = progress * alignment;
-        
+
         if (verbose) {
             cout << "P(Execute " << observations.size() << " actions | π) = " << progress << endl;
             cout << "1[π_{1:" << observations.size() << "} = ô] = " << alignment << endl;
             cout << "P(ô | π) = " << prob << endl;
         }
-        
-        return prob;
+
+        return prob > 0.0 ? log(prob) : -INFINITY;
     } else {
         double totalProb = 0.0;
         
@@ -490,9 +641,203 @@ double computeStage3Probability(const vector<int>& observations,
         if (verbose) {
             cout << "\nP(ô | π) = " << totalProb << endl;
         }
-        
-        return totalProb;
+
+        return totalProb > 0.0 ? log(totalProb) : -INFINITY;
     }
+}
+
+// Parse an observation subsequence file: one action per line in "(name a b c)"
+// form, converted to the model's "name[a,b,c]" naming. Used for partial
+// observability, where the observed actions are a gapped subsequence of the
+// plan and must NOT be approximated by a prefix of the numerator plan.
+// Returns {-1} on an unmapped action (caller should treat as hard error).
+vector<int> parseObservationFile(const string& obsFile, Model* htn, int limit) {
+    vector<int> obs;
+    ifstream f(obsFile);
+    if (!f.is_open()) {
+        cerr << "ERROR: cannot open observation file: " << obsFile << endl;
+        return {-1};
+    }
+    string line;
+    while (getline(f, line)) {
+        size_t a = line.find_first_not_of(" \t\r\n");
+        size_t b = line.find_last_not_of(" \t\r\n");
+        if (a == string::npos) continue;
+        line = line.substr(a, b - a + 1);
+        if (line.empty() || line[0] == ';') continue;
+        if (line.front() == '(') line.erase(0, 1);
+        if (!line.empty() && line.back() == ')') line.pop_back();
+        stringstream ss(line);
+        string name; ss >> name;
+        string arg, args;
+        bool first = true;
+        while (ss >> arg) {
+            if (first) { args = arg; first = false; }
+            else args += "," + arg;
+        }
+        string canonical = args.empty() ? name : (name + "[" + args + "]");
+        int id = findTaskId(htn, canonical);
+        if (id < 0 || id >= htn->numActions) {
+            cerr << "ERROR: observed action \"" << canonical << "\" (from " << obsFile
+                 << ") not found as a primitive action in model" << endl;
+            return {-1};
+        }
+        obs.push_back(id);
+        if (limit > 0 && (int)obs.size() >= limit) break;
+    }
+    return obs;
+}
+
+// Tier 3 (partial observability): rebuild the observation-consistent plan into
+// each hypothesis's MOST FAVORABLE valid execution — observed actions stay in
+// observation order, scheduled as early as possible; unobserved actions are
+// deferred past the last observation whenever ordering constraints and
+// executability allow. The planner's plan interleaves unobserved actions
+// arbitrarily, which forces them to be scored as sensor misses (×(1-p_det))
+// even when a valid deferred placement would let them be "not executed yet".
+// Returns the rearranged plan, or the original plan on any failure (with a
+// warning), so behaviour degrades to the previous semantics rather than
+// corrupting the result.
+vector<int> rearrangeMostFavorablePlacement(Model* htn, const vector<int>& plan,
+                                            const vector<int>& observations,
+                                            const set<pair<int,int>>& orderingConstraints,
+                                            int* unobsBeforeLastObs_orig,
+                                            int* unobsBeforeLastObs_new) {
+    size_t n = plan.size();
+    size_t m = observations.size();
+
+    // Occurrence bookkeeping per action id: how many occurrences of this id
+    // must be scheduled as observed (in observation order) vs unobserved.
+    map<int,int> remainingObs, remainingUnobs, remainingTotal;
+    for (int a : plan) remainingTotal[a]++;
+    {
+        // leftmost embedding of observations into the plan determines the
+        // observed-occurrence multiset
+        map<int,int> tmp = remainingTotal;
+        size_t oi = 0;
+        for (size_t i = 0; i < n && oi < m; i++) {
+            if (plan[i] == observations[oi]) oi++;
+        }
+        if (oi < m) {
+            cerr << "WARNING [tier3]: observations are not a subsequence of the numerator plan; "
+                 << "keeping the planner's placement" << endl;
+            return plan;
+        }
+        for (size_t j = 0; j < m; j++) remainingObs[observations[j]]++;
+        for (const auto& e : remainingTotal) {
+            remainingUnobs[e.first] = e.second - (remainingObs.count(e.first) ? remainingObs[e.first] : 0);
+            if (remainingUnobs[e.first] < 0) {
+                cerr << "WARNING [tier3]: observation multiset exceeds plan multiset; "
+                     << "keeping the planner's placement" << endl;
+                return plan;
+            }
+        }
+    }
+
+    // diagnostic: unobserved actions before the last observed action, original
+    if (unobsBeforeLastObs_orig) {
+        size_t oi = 0, lastObsPos = 0;
+        for (size_t i = 0; i < n && oi < m; i++) {
+            if (plan[i] == observations[oi]) { oi++; lastObsPos = i; }
+        }
+        *unobsBeforeLastObs_orig = (int)lastObsPos + 1 - (int)m;
+    }
+
+    unordered_set<int> state;
+    for (int i = 0; i < htn->s0Size; i++) state.insert(htn->s0List[i]);
+
+    vector<int> result;
+    result.reserve(n);
+    size_t obsPtr = 0;
+
+    for (size_t step = 0; step < n; step++) {
+        set<int> available = computeAvailableSet(htn, remainingTotal, state, orderingConstraints);
+        if (available.empty()) {
+            cerr << "WARNING [tier3]: rearrangement deadlocked at step " << step
+                 << "; keeping the planner's placement" << endl;
+            return plan;
+        }
+
+        int chosen = -1;
+        bool asObserved = false;
+
+        if (obsPtr < m && available.count(observations[obsPtr]) &&
+            remainingObs[observations[obsPtr]] > 0) {
+            // schedule the next observed action as early as possible
+            chosen = observations[obsPtr];
+            asObserved = true;
+        } else if (obsPtr < m) {
+            // must unblock the next observation: schedule an unobserved action,
+            // preferring a known ordering-predecessor of it
+            int target = observations[obsPtr];
+            for (int a : available) {
+                if (remainingUnobs[a] > 0 && orderingConstraints.count({a, target})) {
+                    chosen = a; break;
+                }
+            }
+            if (chosen < 0) {
+                for (int a : available) {
+                    if (remainingUnobs[a] > 0) { chosen = a; break; }
+                }
+            }
+            if (chosen < 0) {
+                cerr << "WARNING [tier3]: only out-of-order observed occurrences available; "
+                     << "keeping the planner's placement" << endl;
+                return plan;
+            }
+        } else {
+            // observations all placed: schedule the deferred tail, preferring
+            // choices that keep the next available set small (probable tail)
+            int bestNext = INT_MAX;
+            for (int a : available) {
+                if (remainingTotal[a] <= 0) continue;
+                unordered_set<int> ns = state;
+                applyAction(htn, ns, a);
+                remainingTotal[a]--;
+                int sz = (int)computeAvailableSet(htn, remainingTotal, ns, orderingConstraints).size();
+                remainingTotal[a]++;
+                if (sz < bestNext) { bestNext = sz; chosen = a; }
+            }
+        }
+
+        if (chosen < 0) {
+            cerr << "WARNING [tier3]: no schedulable action at step " << step
+                 << "; keeping the planner's placement" << endl;
+            return plan;
+        }
+
+        result.push_back(chosen);
+        applyAction(htn, state, chosen);
+        remainingTotal[chosen]--;
+        if (asObserved) { remainingObs[chosen]--; obsPtr++; }
+        else if (remainingUnobs[chosen] > 0) remainingUnobs[chosen]--;
+        else if (remainingObs[chosen] > 0) {
+            // consumed an occurrence reserved for a (later) observation of the
+            // same id — the leftmost re-matching below still validates this
+            remainingObs[chosen]--;
+        }
+    }
+
+    if (obsPtr < m) {
+        cerr << "WARNING [tier3]: rearranged plan dropped observations; "
+             << "keeping the planner's placement" << endl;
+        return plan;
+    }
+
+    if (unobsBeforeLastObs_new) {
+        size_t oi = 0, lastObsPos = 0;
+        for (size_t i = 0; i < result.size() && oi < m; i++) {
+            if (result[i] == observations[oi]) { oi++; lastObsPos = i; }
+        }
+        if (oi < m) {
+            cerr << "WARNING [tier3]: verification re-embedding failed; "
+                 << "keeping the planner's placement" << endl;
+            return plan;
+        }
+        *unobsBeforeLastObs_new = (int)lastObsPos + 1 - (int)m;
+    }
+
+    return result;
 }
 
 // ============================================================================
@@ -523,7 +868,11 @@ int main(int argc, char* argv[]) {
     int numObservations = (argc > 5) ? atoi(argv[5]) : -1;
     bool fullObservability = (argc > 6) ? (atoi(argv[6]) != 0) : true;
     double pDet = (argc > 7) ? atof(argv[7]) : 0.9;
-    
+    // Optional: file holding the actual observed subsequence (partial obs).
+    // When given, Stage III scores these real (gapped) observations instead of
+    // slicing a prefix of the numerator plan.
+    string obsFile = (argc > 8) ? argv[8] : "";
+
     cout << "============================================================" << endl;
     cout << "Normalized HTN Goal Recognition Likelihood" << endl;
     cout << "============================================================" << endl;
@@ -548,121 +897,208 @@ int main(int argc, char* argv[]) {
         return 1;
     }
     
+    // Fail loudly on unmapped action names: silently dropping them shifts the
+    // plan, corrupting every stage's result without any visible symptom.
+    // "__"-prefixed names are technical compiler artifacts (method-precondition
+    // markers etc.): zero-cost, effect-free, with grounding-specific names.
+    // They are projected out of BOTH plans unconditionally — scoring them as
+    // decision steps in one plan but not the other (they rarely map across
+    // groundings) would asymmetrically deflate that plan's probability.
+    int obsTechnical = 0;
     vector<int> obsPlan;
     for (const string& actionStr : obsPlanStrings) {
-        int actionId = findTaskId(htn, actionStr);
-        if (actionId >= 0 && actionId < htn->numActions) {
-            obsPlan.push_back(actionId);
+        if (actionStr.rfind("__", 0) == 0) {
+            obsTechnical++;
+            continue;
         }
+        int actionId = findTaskId(htn, actionStr);
+        if (actionId < 0) {
+            cerr << "ERROR: action \"" << actionStr
+                 << "\" from observation plan log not found in model" << endl;
+            return 2;
+        }
+        if (actionId >= htn->numActions) {
+            cerr << "ERROR: \"" << actionStr << "\" from observation plan log is not a primitive action" << endl;
+            return 2;
+        }
+        obsPlan.push_back(actionId);
     }
-    
+
     // Parse baseline plan (π_base)
     vector<string> basePlanStrings = parsePlanFromLog(baselineLogFile);
     if (basePlanStrings.empty()) {
         cerr << "Error: No plan found in baseline log file" << endl;
         return 1;
     }
-    
+
+    int baseTechnical = 0;
     vector<int> basePlan;
     for (const string& actionStr : basePlanStrings) {
-        int actionId = findTaskId(htn, actionStr);
-        if (actionId >= 0 && actionId < htn->numActions) {
-            basePlan.push_back(actionId);
+        if (actionStr.rfind("__", 0) == 0) {
+            baseTechnical++;
+            continue;
         }
+        int actionId = findTaskId(htn, actionStr);
+        if (actionId < 0) {
+            cerr << "ERROR: action \"" << actionStr
+                 << "\" from baseline plan log not found in model" << endl;
+            return 2;
+        }
+        if (actionId >= htn->numActions) {
+            cerr << "ERROR: \"" << actionStr << "\" from baseline plan log is not a primitive action" << endl;
+            return 2;
+        }
+        basePlan.push_back(actionId);
     }
     
-    cout << "\nObservation plan (π^+): " << obsPlan.size() << " actions" << endl;
-    cout << "Baseline plan (π_base): " << basePlan.size() << " actions" << endl;
+    cout << "\nObservation plan (π^+): " << obsPlan.size() << " actions"
+         << " (projected out " << obsTechnical << " technical)" << endl;
+    cout << "Baseline plan (π_base): " << basePlan.size() << " actions"
+         << " (projected out " << baseTechnical << " technical)" << endl;
     
     // Prepare observations
     vector<int> observations;
-    if (numObservations < 0 || numObservations > (int)obsPlan.size()) {
-        observations = obsPlan;
-        numObservations = obsPlan.size();
+    if (!obsFile.empty()) {
+        // Partial observability: the observed actions are a gapped subsequence
+        // of the plan, read from file — not a contiguous prefix of π^+.
+        observations = parseObservationFile(obsFile, htn, numObservations);
+        if (observations.size() == 1 && observations[0] == -1) {
+            return 2;
+        }
+        numObservations = observations.size();
+        cout << "Using " << numObservations << " observed actions from " << obsFile
+             << " (partial subsequence)" << endl;
     } else {
-        observations = vector<int>(obsPlan.begin(), obsPlan.begin() + numObservations);
+        if (numObservations < 0 || numObservations > (int)obsPlan.size()) {
+            observations = obsPlan;
+            numObservations = obsPlan.size();
+        } else {
+            observations = vector<int>(obsPlan.begin(), obsPlan.begin() + numObservations);
+        }
+        cout << "Using " << numObservations << " observations (plan prefix)" << endl;
     }
     
-    cout << "Using " << numObservations << " observations" << endl;
-    
-    // Parse decomposition trees to get task-method counts and track used methods
-    set<int> usedMethodIds;
-    // bool obsTopWrapperSeen = false;
-    map<string, int> obsTaskMethodCounts = parseDecompositionTreeFromLog(observationLogFile, htn, &usedMethodIds);
-    map<string, int> baseTaskMethodCounts = parseDecompositionTreeFromLog(baselineLogFile, htn, &usedMethodIds);
+    // Parse decomposition trees to get task-method counts and track used methods.
+    // Keep the two plans' method sets separate: pooling them lets the baseline's
+    // ordering constraints leak into scoring the observed plan and vice versa.
+    set<int> obsUsedMethodIds;
+    set<int> baseUsedMethodIds;
+    map<string, int> obsTaskMethodCounts = parseDecompositionTreeFromLog(observationLogFile, htn, &obsUsedMethodIds);
+    map<string, int> baseTaskMethodCounts = parseDecompositionTreeFromLog(baselineLogFile, htn, &baseUsedMethodIds);
 
-    // if (obsTopWrapperSeen) {
-    //     map<string, int> filteredBaseCounts;
-    //     auto topIt = baseTaskMethodCounts.find("__top[]");
-    //     if (topIt != baseTaskMethodCounts.end()) {
-    //         filteredBaseCounts["__top[]"] = topIt->second;
-    //     }
-    //     baseTaskMethodCounts = filteredBaseCounts;
-    // }
-    
-    // Extract ordering constraints only from methods actually used in the decomposition
-    cout << "Extracting ordering constraints from " << usedMethodIds.size() << " used methods (out of " << htn->numMethods << " total)..." << endl;
-    set<pair<int,int>> orderingConstraints = extractOrderingConstraints(htn, &usedMethodIds);
-    cout << "Extraction complete. Found " << orderingConstraints.size() << " ordering constraints." << endl;
-    
+    cout << "Extracting ordering constraints (observation plan: " << obsUsedMethodIds.size()
+         << " methods, baseline plan: " << baseUsedMethodIds.size()
+         << " methods, out of " << htn->numMethods << " total)..." << endl;
+    set<pair<int,int>> obsOrderingConstraints = extractOrderingConstraints(htn, &obsUsedMethodIds);
+    set<pair<int,int>> baseOrderingConstraints = extractOrderingConstraints(htn, &baseUsedMethodIds);
+    cout << "Extraction complete. Observation plan: " << obsOrderingConstraints.size()
+         << " constraints, baseline plan: " << baseOrderingConstraints.size() << " constraints." << endl;
+
+    // Tier 3: under partial observability, replace the planner's arbitrary
+    // placement of unobserved actions with the hypothesis's most favorable
+    // valid placement (defer past the last observation where possible)
+    if (!fullObservability && !obsFile.empty()) {
+        int beforeOrig = -1, beforeNew = -1;
+        vector<int> rearranged = rearrangeMostFavorablePlacement(
+            htn, obsPlan, observations, obsOrderingConstraints, &beforeOrig, &beforeNew);
+        cout << "TIER3_PLACEMENT unobs_before_last_obs_orig=" << beforeOrig
+             << " rearranged=" << beforeNew << endl;
+        obsPlan = rearranged;
+    }
+
     // ========================================================================
     // STEP 1: COMPUTE NUMERATOR P̃(ô, π^+, N^+ | N^g, s_0)
     // ========================================================================
-    
+
     cout << "\n" << string(60, '=') << endl;
     cout << "STEP 1: Numerator - Observation-Consistent Execution" << endl;
     cout << string(60, '=') << endl;
-    double obs_stage1 = computeStage1Probability(obsTaskMethodCounts, true);
-    double obs_stage2 = computeStage2Probability(htn, obsPlan, orderingConstraints, true);
-    double obs_stage3 = computeStage3Probability(observations, obsPlan, fullObservability, pDet, htn, true);
-    
-    double numerator = obs_stage1 * obs_stage2 * obs_stage3;
-    
-    cout << "\nNumerator: P̃(ô, π^+, N^+ | N^g, s_0) = " << scientific << numerator << endl;
-    
+    double obs_stage1_log = computeStage1LogProbability(obsTaskMethodCounts, true);
+    double obs_stage2_log = computeStage2LogProbability(htn, obsPlan, obsOrderingConstraints, "numerator", true);
+    double obs_stage3_log = computeStage3LogProbability(observations, obsPlan, fullObservability, pDet, htn, true);
+
+    double log_numerator = obs_stage1_log + obs_stage2_log + obs_stage3_log;
+
+    cout << "\nNumerator: log P̃(ô, π^+, N^+ | N^g, s_0) = " << scientific << log_numerator << endl;
+
     // ========================================================================
     // STEP 2: COMPUTE DENOMINATOR P̃(N_base, π_base | N^g, s_0)
     // ========================================================================
-    
+
     cout << "\n" << string(60, '=') << endl;
     cout << "STEP 2: Denominator - Baseline Unconstrained Execution" << endl;
     cout << string(60, '=') << endl;
-    
+
     // Use pre-parsed baseline task-method counts
-    double base_stage1 = computeStage1Probability(baseTaskMethodCounts, true);
-    double base_stage2 = computeStage2Probability(htn, basePlan, orderingConstraints, true);
-    
-    double denominator = base_stage1 * base_stage2;
-    
-    cout << "\nDenominator: P̃(N_base, π_base | N^g, s_0) = " << scientific << denominator << endl;
-    
+    double base_stage1_log = computeStage1LogProbability(baseTaskMethodCounts, true);
+    double base_stage2_planner_log = computeStage2LogProbability(htn, basePlan, baseOrderingConstraints, "denominator", true);
+    // Tier 2: the denominator is defined as the MOST PROBABLE unconstrained
+    // execution; approximate its linearization greedily instead of trusting the
+    // planner's arbitrary cost-optimal one, and keep whichever scores higher.
+    double base_stage2_greedy_log = computeGreedyMaxProbLogProbability(htn, basePlan, baseOrderingConstraints, "denominator-greedy", true);
+    double base_stage2_log = max(base_stage2_planner_log, base_stage2_greedy_log);
+
+    double log_denominator = base_stage1_log + base_stage2_log;
+
+    // Tier 1 clamp: the observation-consistent execution is itself one of the
+    // unconstrained executions the denominator maximizes over, so the
+    // denominator can never be smaller than the numerator without Stage III.
+    // This guarantees P̂ = exp(numerator - denominator) * StageIII <= 1.
+    // A positive margin means the greedy argmax proxy failed to dominate the
+    // observed execution — reported machine-readably to quantify proxy quality.
+    double obs_execution_log = obs_stage1_log + obs_stage2_log;
+    double clamp_margin = obs_execution_log - log_denominator;
+    cout << "TIER1_CLAMP " << (clamp_margin > 0 ? 1 : 0) << " "
+         << fixed << setprecision(6) << clamp_margin << endl;
+    if (clamp_margin > 0) {
+        cout << "Note: observation-consistent execution outscores both denominator" << endl;
+        cout << "linearizations; clamping denominator to it (ratio <= 1 invariant)." << endl;
+        log_denominator = obs_execution_log;
+    }
+
+    cout << "\nDenominator: log P̃(N*, π* | N^g, s_0) = " << scientific << log_denominator
+         << "  (planner: " << base_stage2_planner_log
+         << ", greedy: " << base_stage2_greedy_log << ")" << endl;
+
     // ========================================================================
-    // STEP 3: COMPUTE NORMALIZED LIKELIHOOD
+    // STEP 3: COMPUTE NORMALIZED LIKELIHOOD (in log space)
     // ========================================================================
-    
-    double normalized_likelihood = numerator / denominator;
-    
+
+    if (!isfinite(log_denominator)) {
+        cerr << "ERROR: denominator probability is zero or invalid (log = "
+             << log_denominator << "); cannot normalize" << endl;
+        return 3;
+    }
+
+    double log_normalized_likelihood = log_numerator - log_denominator;
+    double normalized_likelihood = exp(log_normalized_likelihood);
+
     cout << "\n" << string(60, '=') << endl;
     cout << "FINAL RESULTS" << endl;
     cout << string(60, '=') << endl;
     cout << fixed << setprecision(10);
     cout << "\nNumerator (ô, π^+, N^+):" << endl;
-    cout << "  Stage I:   P(N^+ | N^g)       = " << obs_stage1 << endl;
-    cout << "  Stage II:  P(π^+ | N^+, s_0)  = " << obs_stage2 << endl;
-    cout << "  Stage III: P(ô | π^+)         = " << obs_stage3 << endl;
-    cout << "  Product:   P̃(ô, π^+, N^+)    = " << scientific << numerator << endl;
-    
+    cout << "  Stage I:   log P(N^+ | N^g)       = " << obs_stage1_log << endl;
+    cout << "  Stage II:  log P(π^+ | N^+, s_0)  = " << obs_stage2_log << endl;
+    cout << "  Stage III: log P(ô | π^+)         = " << obs_stage3_log << endl;
+    cout << "  Sum:       log P̃(ô, π^+, N^+)    = " << scientific << log_numerator << endl;
+
     cout << "\nDenominator (baseline):" << endl;
-    cout << "  Stage I:   P(N_base | N^g)          = " << fixed << base_stage1 << endl;
-    cout << "  Stage II:  P(π_base | N_base, s_0)  = " << scientific << base_stage2 << endl;
-    cout << "  Product:   P̃(N_base, π_base)       = " << denominator << endl;
-    
+    cout << "  Stage I:   log P(N_base | N^g)          = " << fixed << base_stage1_log << endl;
+    cout << "  Stage II:  log P(π_base | N_base, s_0)  = " << scientific << base_stage2_log << endl;
+    cout << "  Sum:       log P̃(N_base, π_base)       = " << log_denominator << endl;
+
     cout << "\n" << string(60, '-') << endl;
     cout << "Normalized Likelihood:" << endl;
     cout << "  P̂(ô | N^g, s_0) = " << normalized_likelihood << endl;
-    cout << "  log P̂(ô | N^g, s_0) = " << fixed << log(normalized_likelihood) << endl;
+    cout << "  log P̂(ô | N^g, s_0) = " << fixed << log_normalized_likelihood << endl;
     cout << string(60, '=') << endl;
-    
+
+    // Machine-readable result line (parsed by compute_posterior.sh; avoids
+    // grepping for the unicode P̂ character, which is locale-sensitive)
+    cout << "LIKELIHOOD_RESULT " << scientific << setprecision(10) << normalized_likelihood << endl;
+    cout << "LOG_LIKELIHOOD_RESULT " << fixed << setprecision(10) << log_normalized_likelihood << endl;
+
     delete htn;
     return 0;
 }

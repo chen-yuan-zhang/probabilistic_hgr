@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
@@ -63,106 +64,181 @@ bool contains(const string& str, const string& substr) {
 // HYPOTHESIS EXTRACTION
 // ============================================================================
 
+// Convert "task[p1,p2]" to "(task p1 p2)"; returns "" if the token is not a task
+static string taskTokenToSexpr(const string& token) {
+    size_t bracketPos = token.find('[');
+    if (bracketPos == string::npos) return "";
+    size_t closeBracket = token.find(']');
+    if (closeBracket == string::npos || closeBracket < bracketPos) return "";
+    string taskName = token.substr(0, bracketPos);
+    string params = token.substr(bracketPos + 1, closeBracket - bracketPos - 1);
+    for (char& c : params) {
+        if (c == ',') c = ' ';
+    }
+    if (params.empty()) return "(" + taskName + ")";
+    return "(" + taskName + " " + params + ")";
+}
+
+// Extract instantiated dish tasks from a method encoding region such as
+// "<...;makeBolognese[pan1];m-makeBolognese;...>" — including the nested form
+// "<<hypothesis-N;makeChicken[rt1];m-makeChicken;...>;...>" the grounder emits
+// when it inlines a dish into the hypothesis method application itself.
+// The region spans from the first '<' to the LAST '>' of the token stream.
+static void collectTasksFromEncoding(const string& encodingRegion, vector<string>& out) {
+    string region = encodingRegion;
+    size_t lastGt = region.rfind('>');
+    if (lastGt != string::npos) region = region.substr(0, lastGt);
+    // split on ';' and strip any '<'/'>' wrapping from each token
+    stringstream ss(region);
+    string part;
+    while (getline(ss, part, ';')) {
+        string task = trim(part);
+        while (!task.empty() && (task.front() == '<' || task.front() == '>')) task.erase(0, 1);
+        while (!task.empty() && (task.back() == '<' || task.back() == '>')) task.pop_back();
+        if (task.empty() || startsWith(task, "m-") || startsWith(task, "_") ||
+            task.find_first_not_of("0123456789,-") == string::npos) {
+            continue;  // skip method names and numeric encodings
+        }
+        string sexpr = taskTokenToSexpr(task);
+        if (!sexpr.empty()) out.push_back(sexpr);
+    }
+}
+
+// Numeric child node ids appear after the encoding's closing '>' (or after the
+// method name for plain splitting methods)
+static void collectChildIds(const string& afterArrow, vector<long>& out) {
+    size_t start = 0;
+    size_t lastGt = afterArrow.rfind('>');
+    if (lastGt != string::npos) start = lastGt + 1;
+    stringstream ss(afterArrow.substr(start));
+    string tok;
+    bool first = (lastGt == string::npos);  // plain form: skip the method-name token
+    while (ss >> tok) {
+        if (first) { first = false;
+            if (tok.find_first_not_of("0123456789") != string::npos) continue; }
+        if (!tok.empty() && tok.find_first_not_of("0123456789") == string::npos) {
+            out.push_back(stol(tok));
+        }
+    }
+}
+
 // Extract instantiated subtasks from log file
 // Returns a string like "(and (makeNoodles spaghetti pot1) (makeBolognese pan1))"
+//
+// Walks the decomposition tree from the hypothesis method's children. The
+// grounder splits hypothesis methods into chains of "_splitted" methods; a
+// subtask can appear either inlined in a "<...;task[args];...>" method
+// encoding, or as an ordinary child node of a plain splitting method. The
+// former-only pattern matching silently dropped subtasks of the latter form
+// (e.g. one dish of a 3-dish menu), producing truncated baseline problems.
 string extractInstantiatedSubtasks(const string& logFile) {
     ifstream file(logFile);
     if (!file.is_open()) {
         cerr << "Error: Cannot open log file: " << logFile << endl;
         return "";
     }
-    
-    // Two-pass approach: first find hypothesis name, then find splitted lines
+
+    map<long, string> nodeLines;   // node id -> full tree line
     string hypothesisName = "";
-    vector<string> allLines;
+    vector<long> rootChildren;
+    vector<string> rootTasks;      // dishes inlined into the root method encoding
     string line;
-    bool inDecompTree = false;
-    
-    // Pass 1: Read all lines and find hypothesis name
+    bool inTree = false;
+
     while (getline(file, line)) {
         line = trim(line);
-        
-        if (contains(line, "root 0")) {
-            inDecompTree = true;
-        }
-        
-        if (inDecompTree) {
-            allLines.push_back(line);
-            
-            // Find hypothesis name from mtlt decomposition
-            if (hypothesisName.empty() && (contains(line, "mtlt[]") || contains(line, "tlt[]") || contains(line, "__top[] ->"))) {
-                size_t arrowPos = line.find("->");
-                if (arrowPos != string::npos) {
-                    string afterArrow = line.substr(arrowPos + 2);
-                    afterArrow = trim(afterArrow);
-                    
-                    // Extract hypothesis name (first token)
-                    vector<string> parts = split(afterArrow, ' ');
 
-                    // print debug info
-                    cout << "Debug: Found candidate hypothesis line: " << line << endl;
-                    if (parts.size() > 0) {
-                        hypothesisName = trim(parts[0]);
-                    }
+        if (!inTree) {
+            if (startsWith(line, "root ")) inTree = true;
+            continue;
+        }
+        if (contains(line, "<==")) break;
+
+        size_t sp = line.find(' ');
+        if (sp == string::npos) continue;
+        string idStr = line.substr(0, sp);
+        if (idStr.empty() || idStr.find_first_not_of("0123456789") != string::npos) continue;
+        long id = stol(idStr);
+        nodeLines[id] = line;
+
+        // Hypothesis root, either the plain form
+        //   "601 mtlt[] -> hypothesis-61 1081 1085 1107"
+        // or with a dish inlined into the hypothesis method application:
+        //   "1004 mtlt[] -> <<hypothesis-699;makeChicken[rt1];m-makeChicken;...>;...> 1081 ..."
+        if (hypothesisName.empty() &&
+            (contains(line, "mtlt[]") || contains(line, "tlt[]") || contains(line, "__top[] ->"))) {
+            size_t arrowPos = line.find("->");
+            if (arrowPos != string::npos) {
+                string afterArrow = trim(line.substr(arrowPos + 2));
+                cerr << "Debug: Found candidate hypothesis line: " << line << endl;
+                vector<string> parts = split(afterArrow, ' ');
+                if (!parts.empty()) hypothesisName = trim(parts[0]);
+                if (startsWith(afterArrow, "<")) {
+                    collectTasksFromEncoding(afterArrow, rootTasks);
                 }
+                collectChildIds(afterArrow, rootChildren);
             }
         }
     }
-    
+
     if (hypothesisName.empty()) {
         return "";
     }
-    
-    // Pass 2: Find splitted lines with actual subtasks
-    vector<string> tasks;
-    for (const string& l : allLines) {
-        // Look for hypothesis_splitted lines
-        // Pattern: "1089 hypothesis-1_splitted_1088[] -> <...;makeBolognese[pan1];...>"
-        if (contains(l, hypothesisName) && contains(l, "_splitted")) {
-            size_t arrowPos = l.find("->");
-            if (arrowPos == string::npos) continue;
-            
-            string afterArrow = l.substr(arrowPos + 2);
-            afterArrow = trim(afterArrow);
-            
-            // Look for method encoding with subtasks
-            // Pattern: "<...; subtask[params];...>"
+
+    // Walk the tree from the hypothesis method's children
+    vector<string> tasks = rootTasks;
+    vector<long> queue = rootChildren;
+    set<long> visited;
+
+    while (!queue.empty()) {
+        long id = queue.front();
+        queue.erase(queue.begin());
+        if (visited.count(id)) continue;
+        visited.insert(id);
+
+        auto it = nodeLines.find(id);
+        if (it == nodeLines.end()) continue;
+        const string& l = it->second;
+
+        size_t sp = l.find(' ');
+        size_t arrowPos = l.find("->");
+        if (sp == string::npos || arrowPos == string::npos || arrowPos <= sp) continue;
+        string nodeName = trim(l.substr(sp + 1, arrowPos - sp - 1));
+        string afterArrow = trim(l.substr(arrowPos + 2));
+
+        // Skip technical wrapper nodes
+        if (startsWith(nodeName, "<abs>") || startsWith(nodeName, "__")) continue;
+
+        // tlt/mtlt wrapper tasks (monroe-style single top-level goal) are
+        // pass-through: recurse to the real goal task instead of emitting them
+        bool isSplitting = contains(nodeName, "_splitted") || startsWith(nodeName, "_") ||
+                           startsWith(nodeName, "m-") ||
+                           startsWith(nodeName, "tlt[") || startsWith(nodeName, "mtlt[");
+        if (isSplitting) {
+            // A splitting method may inline one dish in its "<...>" encoding AND
+            // chain to further nodes via child ids — handle both, always
             if (startsWith(afterArrow, "<")) {
-                size_t start = 1;  // Skip <
-                size_t end = afterArrow.find('>');
-                if (end == string::npos) continue;
-                
-                string methodEncoding = afterArrow.substr(start, end - start);
-                vector<string> parts = split(methodEncoding, ';');
-                
-                // Look for task[params] patterns (skip method names starting with m-, numbers, etc.)
-                for (const string& part : parts) {
-                    string task = trim(part);
-                    if (task.empty() || startsWith(task, "m-") || startsWith(task, "0") || 
-                        startsWith(task, "-") || task.find_first_not_of("0123456789,-") == string::npos ||
-                        startsWith(task, "_")) {
-                        continue;  // Skip method names and numeric encodings
-                    }
-                    
-                    // Convert task[param1,param2] to (task param1 param2)
-                    size_t bracketPos = task.find('[');
-                    if (bracketPos != string::npos) {
-                        string taskName = task.substr(0, bracketPos);
-                        size_t closeBracket = task.find(']');
-                        if (closeBracket != string::npos) {
-                            string params = task.substr(bracketPos + 1, closeBracket - bracketPos - 1);
-                            // Replace commas with spaces
-                            for (char& c : params) {
-                                if (c == ',') c = ' ';
-                            }
-                            tasks.push_back("(" + taskName + " " + params + ")");
-                        }
-                    }
-                }
+                collectTasksFromEncoding(afterArrow, tasks);
             }
+            collectChildIds(afterArrow, queue);
+        } else {
+            // An ordinary instantiated subtask node, e.g. "1087 makeLettuce[bowl1] -> m-makeLettuce ..."
+            string sexpr = taskTokenToSexpr(nodeName);
+            if (!sexpr.empty()) tasks.push_back(sexpr);
         }
     }
-    
+
+    // Deduplicate while preserving order (a dish can surface via both an
+    // encoding and a tree node); the catalogue never repeats a dish in a menu
+    {
+        vector<string> unique;
+        set<string> seen;
+        for (const string& t : tasks) {
+            if (seen.insert(t).second) unique.push_back(t);
+        }
+        tasks = unique;
+    }
+
     // Build result
     if (tasks.size() == 0) {
         return "";

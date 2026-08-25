@@ -1,1 +1,58 @@
 .DS_Store
+
+# CMake build tree
+build/
+cmake-build-*/
+
+# Compiled PANDA toolchain (build from source per platform, not portable)
+pandaPIparser
+pandaPIgrounder
+pplanner
+pandaPIpgrRepairVerify
+
+# Compiled estimators from this repository
+compute_monroe
+compute_normalized_likelihood
+compute_normalized_likelihood_old
+compute_posterior
+compute_posterior_probabilities
+compute_manual
+posterior_helper
+
+# Object files / libraries
+*.o
+*.a
+*.so
+*.dylib
+
+# Experiment output
+results_full/
+results_partial/
+results_base*/
+monroe_full_*/
+posterior_estimation*/
+*.err
+*.log
+
+# Generated planner intermediates
+*.psas
+*.pgr
+*.htn
+sas_plan*
+
+# ...but the checked-in benchmark traces and examples are inputs, not generated
+# output, so keep them visible to git.
+!benchmark/**
+!example-pgr/**
+!example-verify/**
+
+# Smoke fixtures and scripts are kept; smoke run output is not.
+!smoke/*.sh
+!smoke/obs.txt
+!smoke/p3_mtlt.hddl
+smoke/run_*/
+smoke/run_*.log
+
+# Python
+__pycache__/
+*.pyc

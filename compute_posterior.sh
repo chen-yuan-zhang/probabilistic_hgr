@@ -14,8 +14,6 @@
 # Usage: ./compute_posterior.sh <domain_file> <problem_file> <observation_file> <num_obs> <k_iterations>
 ################################################################################
 
- ./compute_posterior_monroe.sh benchmarks/monroe-100/00-domain/domain.hddl benchmarks/monroe-100/01-problems/p-0001-clear-road-wreck.hddl benchmarks/monroe-100/02-solutions/solution-0001.txt 1 5
-
 set -e  # Exit on error
 
 # Check arguments
@@ -175,9 +173,14 @@ for iteration in $(seq 1 $K_ITERATIONS); do
         exit 1
     fi
     
-    # The PGR file is created in the same directory as observations.txt
+    # The PGR file is created in the same directory as observations.txt.
+    # When NUM_OBS covers the whole solution the encoder names it "-full" instead.
     PGR_FILE="$WORK_DIR/observations.txt-$(printf '%03d' $NUM_OBS).pgr"
-    
+
+    if [ ! -f "$PGR_FILE" ] && [ -f "$WORK_DIR/observations.txt-full.pgr" ]; then
+        PGR_FILE="$WORK_DIR/observations.txt-full.pgr"
+    fi
+
     if [ ! -f "$PGR_FILE" ]; then
         echo "PGR file not found: $PGR_FILE"
         exit 1
@@ -327,12 +330,11 @@ for iteration in $(seq 1 $K_ITERATIONS); do
             1.0 $NUM_OBS 1 0.9 | tee "${ITER_PREFIX}_likelihood.txt"
         
         if [ $? -eq 0 ]; then
-            # Extract likelihood value from output
-            LIKELIHOOD=$(grep "Normalized Likelihood:" "${ITER_PREFIX}_likelihood.txt" -A 1 | \
-                        grep "P̂" | \
-                        sed 's/.*= //')
-            
+            # Extract likelihood value from the machine-readable result line
+            LIKELIHOOD=$(grep "^LIKELIHOOD_RESULT" "${ITER_PREFIX}_likelihood.txt" | awk '{print $2}')
+
             if [ -z "$LIKELIHOOD" ]; then
+                echo "  Warning: no LIKELIHOOD_RESULT line found in likelihood output"
                 LIKELIHOOD="0.0"
             fi
             

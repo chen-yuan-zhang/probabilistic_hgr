@@ -1,5 +1,5 @@
 (define (problem transport1)
- (:domain monroe)
+ (:domain transport)
  (:objects
   ttdriver1 - tow-truck-driver
   ccrew1 - construction-crew
@@ -43,8 +43,8 @@
   vehicle-17807 - vehicle
  )
 
-;; (:htn :tasks (tlt))
-(:htn :tasks (clear-road-wreck pittsford-plaza airport)) ;; org. tlt
+;; (:htn :tasks (tlt)) ;; generic tlt
+ (:htn :tasks (clear-road-wreck pittsford-plaza airport)) ;; org. tlt
 
  (:init
    (wrecked-vehicle pittsford-plaza airport vehicle-17807)

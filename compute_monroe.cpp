@@ -82,40 +82,28 @@ int wrap_tlt(string problem_file) {
     #endif
     
     
-    // Process line by line
+    // Replace the active goal line with the generic (tlt) goal. Plain string
+    // matching: the previous regex version silently failed to match on these
+    // files, leaving the true goal in place — every "iteration" then re-planned
+    // the true goal and recognition was vacuous.
+    bool replaced = false;
     while (getline(file, line)) {
-        // First sed: uncomment if exactly matches
-        regex pattern1(R"(^;; (\(:htn :tasks \(tlt\)\).*$))");
-        smatch match;
-        
-        if (regex_search(line, match, pattern1)) {
-            string uncommented_line = regex_replace(line, pattern1, "$1");
-            content += uncommented_line + "\n";
-            
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        string t = trim(line);
+        if (t.rfind("(:htn", 0) == 0 && t.find("(tlt)") == string::npos) {
+            content += "(:htn :tasks (tlt))\n";
+            replaced = true;
             #ifdef DEBUG
-            cout << "Uncommenting line: " << line << endl;
-            cout << "Matched pattern: " << match[1].str() << endl;
-            cout << "Uncommented line: " << uncommented_line << endl;
-            cout << " " << endl;
+            cout << "Replacing goal line: " << line << endl;
             #endif
-            continue;  // Move to next line after uncommenting
-        }
-        
-        
-        // Second sed: comment out other :htn :tasks lines (but not tlt ones)
-        regex pattern2(R"(^\s*\(:htn :tasks .*$)");
-
-        if (regex_search(line, regex(R"(^\s*\(:htn :tasks .*$)"))) {
-            cout << "Commenting out line: " << line << endl;
-            line = regex_replace(line, pattern2, ";;$1");
-
-            #ifdef DEBUG
-            cout << "Matched pattern: " << match[0].str() << endl;
-            cout << "Commented line: " << line << endl;
-            cout << " " << endl;
-            #endif
+            continue;
         }
         content += line + "\n";
+    }
+    if (!replaced) {
+        cerr << "wrap_tlt(): Error: no active (:htn ...) goal line found in " << problem_file << endl;
+        file.close();
+        return 1;
     }
     
     file.close();
@@ -518,26 +506,19 @@ int step_2(bool is_full_observation = true, bool is_full_obs = false){
     string obs_basename = obs_file.substr(obs_file.find_last_of("/") + 1);
     char num_obs_padded[4];
     string generated_pgr;
-    if (is_full_observation) {
-        snprintf(num_obs_padded, sizeof(num_obs_padded), "%03d", stoi(num_obs_str));
-        generated_pgr = obs_file.substr(0, obs_file.find_last_of("/") + 1) + 
-                        obs_basename + "-" + string(num_obs_padded) + ".pgr";
-    } else {
-        // full observation is "full" instead of number
-        generated_pgr = obs_file.substr(0, obs_file.find_last_of("/") + 1) + 
-                        obs_basename + "-full.pgr";
-        
-    }
+    snprintf(num_obs_padded, sizeof(num_obs_padded), "%03d", stoi(num_obs_str));
+    generated_pgr = obs_file.substr(0, obs_file.find_last_of("/") + 1) +
+                    obs_basename + "-" + string(num_obs_padded) + ".pgr";
+    // when num_obs covers the whole solution the encoder names the file
+    // "-full" instead of the zero-padded count
+    string generated_pgr_full = obs_file.substr(0, obs_file.find_last_of("/") + 1) +
+                    obs_basename + "-full.pgr";
 
-    if (remove(generated_pgr.c_str()) != 0) {
-        #ifdef DEBUG
-            cout << "Removed existing PGR file: " << generated_pgr << endl;
-        #endif
-    } else {
-        #ifdef DEBUG
-            cout << "No existing PGR file to remove: " << generated_pgr << endl;
-        #endif
-    }
+    // Delete BOTH possible stale outputs before encoding: a leftover file from
+    // an earlier iteration (or, historically, another task sharing the
+    // observation path) must never be mistaken for this call's output
+    remove(generated_pgr.c_str());
+    remove(generated_pgr_full.c_str());
 
     int pgr_ret = system(("./htnPrefixEncoding \"" + 
         obs_mode + 
@@ -556,16 +537,24 @@ int step_2(bool is_full_observation = true, bool is_full_obs = false){
         cout << "Completed htnPrefixEncoding for iteration " << curr_iteration << endl;
     #endif
 
-    ifstream pgr_check(generated_pgr);
-    if (!pgr_check.good()) {
-        cerr << "Iteration " << curr_iteration << " - step_2() Error: Generated PGR file not found: " << generated_pgr << endl;
-        return 1;
-    } else {
-        #ifdef DEBUG
-            cout << "Generated PGR file found for iteration " << curr_iteration << ": " << generated_pgr << endl;
-        #endif
+    {
+        ifstream pgr_check(generated_pgr);
+        if (!pgr_check.good()) {
+            // The encoder names its output "-full" instead of the zero-padded
+            // count ONLY when num_obs covers the whole solution; accept that
+            // name only in that case — an unconditional fallback here once
+            // picked up stale full-obs encodings and corrupted iterations >=2
+            bool accept_full = is_full_obs;
+            ifstream pgr_check_full(generated_pgr_full);
+            if (accept_full && pgr_check_full.good()) {
+                generated_pgr = generated_pgr_full;
+            } else {
+                cerr << "Iteration " << curr_iteration << " - step_2() Error: Generated PGR file not found: "
+                     << generated_pgr << (accept_full ? " (nor -full variant)" : "") << endl;
+                return 1;
+            }
+        }
     }
-    pgr_check.close();
 
     string move_cmd = "cp \"" + generated_pgr + "\" \"" + pgr_output + "\"";
 
@@ -587,7 +576,15 @@ int step_3(){
     cout << "=======================================" << endl;
     #endif
 
-    system(("./pplanner \"" + save_dir + to_string(curr_iteration) + "_obs.pgr\" > \"" + save_dir + to_string(curr_iteration) + "_obs_pgr" + ".log\" 2>&1").c_str());
+    // Uniform planner budget for every HTN call (env MONROE_OBS_T, default
+    // 600s), matching the evaluation convention of one fixed per-call budget.
+    const char* tn_env = getenv("MONROE_OBS_T");
+    string obs_t = tn_env ? tn_env : "600";
+    int plan_rc = system(("./pplanner -t " + obs_t + " \"" + save_dir + to_string(curr_iteration) + "_obs.pgr\" > \"" + save_dir + to_string(curr_iteration) + "_obs_pgr" + ".log\" 2>&1").c_str());
+    if (plan_rc != 0) {
+        cerr << "Iteration " << curr_iteration << " - step_3() Error: pplanner failed (rc=" << plan_rc << ")" << endl;
+        return 1;
+    }
     // Plan saved in log file
     #ifdef DEBUG
         cout << "Generated plan for observation-enforcing problem, saved in log file: " << save_dir + to_string(curr_iteration) + "_obs_pgr" + ".log" << endl;
@@ -650,99 +647,66 @@ int step_4(){
         }
     }
 
-    string line;
-    map<int, string> id_to_method;
-
-    while (getline(file, line)) {
-        // if line starts with a number followed by a space, then parse the id and method encoding and save in map
-        if (regex_search(line, regex(R"(^\d+ .*$)"))) {
-            size_t first_space = line.find(' ');
-            int id = stoi(line.substr(0, first_space));
-            string method_encoding = line.substr(first_space + 1);
-            id_to_method[id] = method_encoding;
-        }
-
-         if (line.find("__top[] ->") != string::npos) {
-             // Find last space
-            size_t last_space = line.find_last_of(' ');
-            
-            // Extract substring after last space
-            string number_str = line.substr(last_space + 1);
-            
-            // Convert to int
-            top_task_id = stoi(number_str);
-            
-            #ifdef DEBUG
-            cout << "Final number: " << top_task_id << endl;
-            cout <<" Items in id_to_method map: " << id_to_method.size() << endl;
-            #endif
-            break;
-        }
-    }
-
-    
-    // parse the hypothesis string
-    regex pattern(R"((?:^|;| )([\w-]+\[[^\]]+\])(?:;|\s))");
-    
-    if (id_to_method.find(top_task_id) != id_to_method.end()) {
-        string method_encoding = id_to_method[top_task_id];
-
-        #ifdef DEBUG
-        cout << "Found method encoding for top task id " << top_task_id << ": " << method_encoding << endl;    
-        cout << "Method encoding for top task: " << method_encoding << endl;
-        #endif
-
-        smatch match;
-        if (regex_search(method_encoding, match, pattern)) {
-            single_line_hypothesis = false;
-            curr_hypothesis = match[1].str();
-            #ifdef DEBUG
-            cout << "Extracted hypothesis: " << curr_hypothesis << endl;
-            #endif
-        } else {
-            // Alternative format: hypothesis is one line upper and looks like 13 tlt[] -> m-tlt-plow-road 2329 (without [])
-            // get the last number from the method encoding line
-            single_line_hypothesis = true;
-            
-            #ifdef DEBUG
-            cout << "Alternative hypothesis: " << method_encoding << endl;
-            #endif
-            
-            regex alt_pattern(R"(-> ([a-z\-]+) \d+)");
-            smatch alt_match;
-
-            // get the number at the end of the method encoding line
-            regex number_pattern(R"(\d+$)");
-            smatch number_match;
-            if (regex_search(method_encoding, number_match, number_pattern)) {
-                alt_hypothesis_parameters = id_to_method[stoi(number_match[0].str())];
-                
-                #ifdef DEBUG
-                cout << "Alternative method encoding: " << alt_hypothesis_parameters << endl;
-                #endif  
-                
-                regex method_pattern(R"(([a-z0-9\-_]+\[[a-z\-,]+\]))");
-                smatch method_match;
-                if (regex_search(alt_hypothesis_parameters, method_match, method_pattern)) {
-                    curr_hypothesis = method_match[1].str();
-                    #ifdef DEBUG
-                    cout << "Extracted alternative hypothesis parameters as curr_hypothesis: " << curr_hypothesis << endl;
-                    #endif
-                } else {
-                    cerr << "Iteration " << curr_iteration << " - step_4() Error: No method encoding found for alternative hypothesis parameters in map" << endl;
-                }
-
-                curr_hypothesis = alt_hypothesis_parameters;
-            }
-        }
-    }
-    
     file.close();
-    if (top_task_id == -1) {
-        cerr << "Iteration " << curr_iteration << " - step_4() Error: No __top[] -> line found in log file" << endl;
+
+    // Extract the ground goal via the decomposition-tree walk in
+    // posterior_helper (handles plain, splitted and inline-encoded method
+    // application forms). The previous id-based lookup could collide with
+    // plan-step ids and returned arbitrary plan actions as "hypotheses".
+    string logPath = save_dir + to_string(curr_iteration) + "_obs_pgr.log";
+    string cmd = "./posterior_helper instantiated \"" + logPath + "\" 2>/dev/null";
+    string sexpr;
+    {
+        FILE* pipe = popen(cmd.c_str(), "r");
+        if (!pipe) {
+            cerr << "Iteration " << curr_iteration << " - step_4() Error: cannot run posterior_helper" << endl;
+            return 1;
+        }
+        char buf[4096];
+        while (fgets(buf, sizeof(buf), pipe)) sexpr += buf;
+        pclose(pipe);
+        sexpr = trim(sexpr);
+    }
+
+    if (sexpr.empty()) {
+        cerr << "Iteration " << curr_iteration << " - step_4() Error: posterior_helper returned no goal" << endl;
         return 1;
     }
 
+    // "(and (g a b) ...)" -> first inner group; "(g a b)" -> itself
+    if (sexpr.rfind("(and", 0) == 0) {
+        size_t open = sexpr.find('(', 4);
+        size_t close = sexpr.find(')', open);
+        if (open == string::npos || close == string::npos) {
+            cerr << "Iteration " << curr_iteration << " - step_4() Error: cannot parse goal: " << sexpr << endl;
+            return 1;
+        }
+        sexpr = sexpr.substr(open, close - open + 1);
+    }
+
+    // "(clear-road-wreck p1 p2)" -> "clear-road-wreck[p1,p2]"
+    {
+        string inner = sexpr;
+        if (!inner.empty() && inner.front() == '(') inner.erase(0, 1);
+        if (!inner.empty() && inner.back() == ')') inner.pop_back();
+        stringstream ss(inner);
+        string name, arg, args;
+        ss >> name;
+        bool first = true;
+        while (ss >> arg) {
+            if (first) { args = arg; first = false; }
+            else args += "," + arg;
+        }
+        curr_hypothesis = args.empty() ? name : (name + "[" + args + "]");
+        single_line_hypothesis = false;
+        alt_hypothesis_parameters = "";
+    }
+
+    #ifdef DEBUG
+    cout << "Extracted hypothesis (tree walk): " << curr_hypothesis << endl;
+    #endif
+
+    top_task_id = 0; // extraction succeeded
     return 0;
 }
 
@@ -924,7 +888,10 @@ int step_6(){
     #endif
     
     string baseline_plan_log = save_dir + to_string(curr_iteration) + "_baseline.log";
-    int plan_ret =system(("./pplanner \"" + baseline_grounded_psas_file + "\" > \"" + baseline_plan_log + "\" 2>&1").c_str());
+    // baseline gets the same uniform per-call budget
+    const char* base_t_env = getenv("MONROE_OBS_T");
+    string base_t = base_t_env ? base_t_env : "600";
+    int plan_ret =system(("./pplanner -t " + base_t + " \"" + baseline_grounded_psas_file + "\" > \"" + baseline_plan_log + "\" 2>&1").c_str());
     #ifdef DEBUG
     cout << "Generated plan for baseline problem, saved in log file: " << baseline_plan_log << endl;
     cout << "Plan return code: " << plan_ret << endl;
@@ -1202,15 +1169,22 @@ int main(int argc, char* argv[]) {
 
 
         
-        step_1();
-        step_2(true, stoi(num_obs_str) == num_predicates);
-        step_3();
+        // Stop iterating as soon as a step fails: with the selected schemas
+        // removed, the observation-enforcing problem may become unsolvable
+        // (no further candidates) — continuing would silently reprocess the
+        // previous iteration's stale hypothesis.
+        if (step_1() != 0) break;
+        // MONROE_PARTIAL: use the pgrpo encoding (observations embed as an
+        // ordered subsequence with gaps) instead of pgrfo (contiguous prefix)
+        bool partial_mode = getenv("MONROE_PARTIAL") != nullptr;
+        if (step_2(!partial_mode, stoi(num_obs_str) == num_predicates) != 0) break;
+        if (step_3() != 0) break;
         int outcome = step_4();
-        if (outcome == 2) {
+        if (outcome != 0) {
             break;
         }
-        step_5();
-        step_6();
+        if (step_5() != 0) break;
+        if (step_6() != 0) break;
         step_7();
         step_8();
 
@@ -1234,7 +1208,9 @@ int main(int argc, char* argv[]) {
 
     cout << "Total Time: " << total_time << " seconds" << endl;
     write_final_results();
-    remove_all_files_starts_with_number();
+    // keep per-iteration artifacts: the sweep harness re-scores every
+    // iteration with both estimators from these files
+    // remove_all_files_starts_with_number();
 
     return 0;
 

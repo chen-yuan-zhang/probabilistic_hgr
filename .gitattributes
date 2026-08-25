@@ -1,0 +1,12 @@
+# Normalize to LF in the repository. The PANDA toolchain and the shell scripts
+# are Unix-side consumers, so CRLF must never reach a committed blob.
+* text=auto eol=lf
+
+*.sh   text eol=lf
+*.hddl text eol=lf
+*.py   text eol=lf
+*.cpp  text eol=lf
+*.h    text eol=lf
+
+*.png  binary
+*.pdf  binary

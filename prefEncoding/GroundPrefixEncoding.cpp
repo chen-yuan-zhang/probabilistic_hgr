@@ -555,6 +555,12 @@ bool GroundPrefixEncoding::readSolution(const string &filename, vector<string> &
     bool breakLoop = false;
     if (stopafter > 0 || stopafter == -1) {
         while (getline(fIn, line)) {
+            // strip trailing CR (CRLF files) and whitespace; the last action of a
+            // line is otherwise parsed with a stray ')' and never found in the model
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+                line.pop_back();
+            }
+            if (line.empty()) continue;
             int i = line.find(")(");
             while (i != std::string::npos) { // split lines with multiple actions in it
                 string action = line.substr(0, i + 1);
