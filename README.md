@@ -98,30 +98,37 @@ The C++ estimators in this repository are:
 | `compute_posterior.cpp`             | `compute_posterior`             | normalizes likelihoods into a posterior |
 | `posterior_helper.cpp`              | `posterior_helper`              | log parsing, hypothesis extraction, MTLT rewriting |
 
-They share the HTN model code in `htnModel/` and `utils/`. Build them with:
+They share the HTN model code in `htnModel/` and `utils/`.
+
+**Everything, including the `pandaPIpgrRepairVerify` encoder, builds with CMake:**
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+```
+
+Or, for just the four estimators and no CMake:
 
 ```bash
 ./build.sh
 ```
 
-Verified with g++ 11.4 (C++17) on Ubuntu 22.04 x86-64. `CXX` and `CXXFLAGS` are
-respected, so a different compiler can be substituted.
+Both verified with g++ 11.4 on Ubuntu 22.04 x86-64; `build.sh` respects `CXX`
+and `CXXFLAGS`. Note that CMake writes the binaries into `build/`, whereas the
+pipeline scripts expect them in the repository root — copy them across, or use
+`build.sh`, which builds in place.
 
-> **Note — no CMakeLists.txt.** `build.sh` compiles directly with `g++` rather
-> than via CMake. This repository has no `CMakeLists.txt`: the `build/` tree that
-> used to be committed here was generated in a *different, larger* project (its
-> CMake cache names the source directory `goal_rec_htn` and the project
-> `pandaPIpgrRepairVerify`), and only the build output was ever copied across —
-> never the CMake configuration. The four estimators above need no CMake, so
-> they are compiled explicitly.
->
-> **`prefEncoding/` cannot be rebuilt here.** Those sources are part of
-> `pandaPIpgrRepairVerify`, whose CMake project also pulled in a `verifier/`
-> subproject that is not in this repository. `pandaPIpgrRepairVerify` is
-> therefore shipped only as a prebuilt binary: editing
-> `prefEncoding/GroundPrefixEncoding.cpp` will *not* change the binary the
-> pipeline runs. To rebuild it, get the full sources from
-> [pandaPIpgrRepairVerify](https://github.com/panda-planner-dev/pandaPIpgrRepairVerify).
+### Provenance
+
+This repository derives from
+[pandaPIpgrRepairVerify](https://github.com/panda-planner-dev/pandaPIpgrRepairVerify)
+(BSD 3-Clause; see `LICENSE.pandaPIpgrRepairVerify`). `main.cpp` and `verifier/`
+are vendored from it unmodified, apart from one change in
+`verifier/CMakeLists.txt`, noted at the top of that file, so its include paths do
+not depend on the top-level `project()` name. `htnModel/`, `utils/` and
+`prefEncoding/` are this repository's modified copies — in particular
+`prefEncoding/GroundPrefixEncoding.cpp` fixes an upstream bug where `numTasks`
+was left uninitialized on the non-verification path, and tolerates CRLF input.
 
 ## Usage
 
@@ -186,10 +193,13 @@ traces from the full solutions.
 
 ```
 compute_*.cpp / *.sh      estimators and pipeline drivers
-build.sh                  builds the four estimators
+CMakeLists.txt            builds everything, encoder included
+build.sh                  builds just the four estimators
+main.cpp                  pandaPIpgrRepairVerify entry point (upstream)
 pandaPI* / pplanner       prebuilt PANDA toolchain (Linux x86-64)
 htnModel/                 HTN model and progression network
 prefEncoding/             ground prefix encoding for observation enforcement
+verifier/                 TO plan verifier (upstream, vendored)
 utils/                    shared data structures
 benchmarks/               kitchen-100 and monroe-100 suites
 figures/                  accuracy plots, binned results (CSV), plot.py
