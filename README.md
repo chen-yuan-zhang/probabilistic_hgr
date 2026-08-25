@@ -61,7 +61,7 @@ The surviving likelihoods are normalized into a posterior by `compute_posterior`
 ## Dependencies
 
 The pipeline shells out to the [PANDA](https://panda-planner-dev.github.io/)
-HTN toolchain. These four binaries must be present **in the repository root**:
+HTN toolchain, which it invokes as four binaries in the repository root:
 
 | Binary | Role |
 |--------|------|
@@ -73,11 +73,14 @@ HTN toolchain. These four binaries must be present **in the repository root**:
 Also required: a C++17 compiler, and Python 3 with `matplotlib`/`pandas` for the
 plotting script.
 
-> **Not included.** These four binaries are *not* tracked in this repository — a
-> fresh clone will not have them, and every script fails its startup check until
-> you supply them. Build them from the PANDA sources for your own platform and
-> place them in the repository root. (Binaries present in a working copy carried
-> over from earlier work were built on macOS and will not run on Linux/WSL.)
+**These four are shipped in this repository**, so a fresh clone can run the
+pipeline without building PANDA yourself. They are **Linux x86-64** builds
+(compiled on Ubuntu 22.04): `pandaPIparser` and `pandaPIgrounder` are statically
+linked and should run on any modern x86-64 Linux; `pplanner` and
+`pandaPIpgrRepairVerify` are dynamically linked and additionally need a system
+`glibc`/`libstdc++`. On macOS, on ARM, or under a much older glibc, rebuild them
+from the [PANDA sources](https://github.com/panda-planner-dev) and replace them
+in the repository root.
 
 ## Building
 
@@ -90,18 +93,22 @@ The C++ estimators in this repository are:
 | `compute_posterior.cpp`             | `compute_posterior`             | normalizes likelihoods into a posterior |
 | `posterior_helper.cpp`              | `posterior_helper`              | log parsing, hypothesis extraction, MTLT rewriting |
 
-They share the HTN model code in `htnModel/`, `prefEncoding/`, and `utils/`.
+They share the HTN model code in `htnModel/` and `utils/`. Build them with:
 
-> **Known gap.** `build.sh` invokes CMake, but no `CMakeLists.txt` is tracked in
-> this repository, and the committed `build/` tree is a stale artifact generated
-> on another machine (it hardcodes an absolute macOS source path). `build.sh`
-> will not work as checked in. Until a `CMakeLists.txt` is added, compile
-> directly, e.g.:
->
-> ```bash
-> g++ -O2 -std=c++17 -o compute_normalized_likelihood \
->     compute_normalized_likelihood.cpp htnModel/*.cpp utils/*.cpp
-> ```
+```bash
+./build.sh
+```
+
+Verified with g++ 11.4 (C++17) on Ubuntu 22.04 x86-64. `CXX` and `CXXFLAGS` are
+respected, so a different compiler can be substituted.
+
+> **Note — no CMakeLists.txt.** `build.sh` compiles directly with `g++` rather
+> than via CMake. This repository has no `CMakeLists.txt`: the `build/` tree that
+> used to be committed here was generated in a *different, larger* project (its
+> CMake cache names the source directory `goal_rec_htn` and the project
+> `pandaPIpgrRepairVerify`), and only the build output was ever copied across —
+> never the CMake configuration. Rather than reconstruct it, the four targets
+> here are compiled explicitly, which is all they need.
 
 ## Usage
 
@@ -115,9 +122,9 @@ For example, using 5 observations and extracting the top 5 hypotheses:
 
 ```bash
 ./compute_posterior.sh \
-    benchmark/kitchen-100/00-domain/domain_explicit_hypotheses.hddl \
-    benchmark/kitchen-100/01-problems/p-0003-kitchen.hddl \
-    benchmark/kitchen-100/02-solutions/p-0003-kitchen.txt \
+    benchmarks/kitchen-100/00-domain/domain_explicit_hypotheses.hddl \
+    benchmarks/kitchen-100/01-problems/p-0003-kitchen.hddl \
+    benchmarks/kitchen-100/02-solutions/p-0003-kitchen.txt \
     5 5
 ```
 
@@ -149,33 +156,33 @@ Each sweeps every observation prefix length per problem and writes per-run logs
 and timings under `results_full/` (or the results directory named in the script).
 `MAX_JOBS` controls parallelism (default `10`).
 
-> **Known gap.** These scripts all reference a `benchmarks/` directory, but the
-> benchmarks in this repository live under `benchmark/` (singular). Either rename
-> the directory or fix the paths in the scripts before running a sweep.
+They are run from the repository root and resolve their benchmark paths
+relative to it, so no path editing is needed.
 
 ## Benchmarks
 
 | Suite | Problems | Notes |
 |-------|----------|-------|
-| `benchmark/kitchen-100` | 100 | meal-preparation domain; `domain_explicit_hypotheses.hddl` enumerates candidate goals as explicit hypotheses. Ships full (`02-solutions/`) and partial (`03-partial-solutions/`) observation traces |
-| `benchmark/monroe-100`  | 100 | Monroe emergency-response domain (road clearing, power lines, medical, shelter) |
+| `benchmarks/kitchen-100` | 100 | meal-preparation domain; `domain_explicit_hypotheses.hddl` enumerates candidate goals as explicit hypotheses. Ships full (`02-solutions/`) and partial (`03-partial-solutions/`) observation traces |
+| `benchmarks/monroe-100`  | 100 | Monroe emergency-response domain (road clearing, power lines, medical, shelter) |
 
-`benchmark/kitchen-100/generate_partial_observations.py` derives the partial
+`benchmarks/kitchen-100/generate_partial_observations.py` derives the partial
 traces from the full solutions.
 
 ## Repository layout
 
 ```
 compute_*.cpp / *.sh      estimators and pipeline drivers
+build.sh                  builds the four estimators
+pandaPI* / pplanner       prebuilt PANDA toolchain (Linux x86-64)
 htnModel/                 HTN model and progression network
 prefEncoding/             ground prefix encoding for observation enforcement
 utils/                    shared data structures
-benchmark/                kitchen-100 and monroe-100 suites
+benchmarks/               kitchen-100 and monroe-100 suites
 figures/                  accuracy plots, binned results (CSV), plot.py
 example-pgr/              minimal PGR invocation examples
 example-verify/           plan-verification example
 smoke/                    small end-to-end and estimator-comparison checks
-build/                    stale CMake tree (see "Building")
 ```
 
 ## Results

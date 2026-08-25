@@ -10,3 +10,9 @@
 
 *.png  binary
 *.pdf  binary
+
+# Prebuilt PANDA toolchain: binary, never line-ending converted.
+pandaPIparser          binary
+pandaPIgrounder        binary
+pplanner               binary
+pandaPIpgrRepairVerify binary

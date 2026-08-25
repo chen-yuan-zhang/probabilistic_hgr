@@ -4,13 +4,8 @@
 build/
 cmake-build-*/
 
-# Compiled PANDA toolchain (build from source per platform, not portable)
-pandaPIparser
-pandaPIgrounder
-pplanner
-pandaPIpgrRepairVerify
-
-# Compiled estimators from this repository
+# The prebuilt PANDA toolchain (Linux x86-64) IS tracked — see README.
+# Compiled estimators from this repository are not; run ./build.sh.
 compute_monroe
 compute_normalized_likelihood
 compute_normalized_likelihood_old

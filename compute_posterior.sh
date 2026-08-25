@@ -29,7 +29,7 @@ if [ $# -lt 5 ]; then
     echo "  work_dir        : (optional) Working directory for output"
     echo ""
     echo "Example:"
-    echo "  ./compute_posterior.sh benchmarks/kitchen-100/00-domain/domain_explicit_hypotheses.hddl /Users/katherinei/Library/CloudStorage/OneDrive-TheUniversityofMelbourne/Documents/GitHub/goal_rec_htn/benchmarks/kitchen-100/01-problems/p-0003-kitchen.hddl benchmarks/kitchen-100/02-solutions/p-0003-kitchen.txt 5 5"
+    echo "  ./compute_posterior.sh benchmarks/kitchen-100/00-domain/domain_explicit_hypotheses.hddl benchmarks/kitchen-100/01-problems/p-0003-kitchen.hddl benchmarks/kitchen-100/02-solutions/p-0003-kitchen.txt 5 5"
     exit 1
 fi
 
