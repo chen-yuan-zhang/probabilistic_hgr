@@ -15,6 +15,11 @@ The core contribution is a **three-stage generative likelihood estimator** that
 scores *how probable* an observation sequence is under each candidate goal,
 instead of only asking whether the goal is cost-consistent with the observations.
 
+This is the reference implementation for the KR 2026 paper
+[*A Probabilistic Framework for Hierarchical Goal Recognition*](https://arxiv.org/abs/2604.22256),
+the first planning-based probabilistic framework for hierarchical goal
+recognition over HTNs.
+
 ## Approach
 
 ### Three-stage generative likelihood
@@ -171,8 +176,8 @@ relative to it, so no path editing is needed.
 
 | Suite | Problems | Notes |
 |-------|----------|-------|
-| `benchmarks/kitchen-100` | 100 | meal-preparation domain; `domain_explicit_hypotheses.hddl` enumerates candidate goals as explicit hypotheses. Ships full (`02-solutions/`) and partial (`03-partial-solutions/`) observation traces |
-| `benchmarks/monroe-100`  | 100 | Monroe emergency-response domain (road clearing, power lines, medical, shelter) |
+| `benchmarks/kitchen-100` | 100 | Multi-course meal preparation: 5 starters, 30 main dishes and 5 desserts, giving over 1000 distinct goal combinations. `domain_explicit_hypotheses.hddl` enumerates candidate goals as explicit hypotheses. Ships full (`02-solutions/`) and partial (`03-partial-solutions/`) observation traces |
+| `benchmarks/monroe-100`  | 100 | Monroe emergency response (road clearing, power lines, medical, shelter): 10 lifted goals, 46 methods, 30 actions, averaging 9.6 actions per plan |
 
 `benchmarks/kitchen-100/generate_partial_observations.py` derives the partial
 traces from the full solutions.
@@ -199,11 +204,50 @@ smoke/                    small end-to-end and estimator-comparison checks
 `full_bins.csv` and `partial_bins.csv`, producing `figure_accuracy.{png,pdf}` and
 a top-3 accuracy variant.
 
-The headline empirical finding is a **crossover**: the three-stage generative
-estimator outperforms cost-based recognition below roughly 60% observation ratio,
-and loses to it at high observability. Both methods share the same consistency
-floor — inconsistent hypotheses are ruled out either way — so all of the
-difference lies in how the *consistent* set is graded. Grading pays off most when
-that set is large (few observations), and matters least once observations have
-narrowed it to near a single candidate, at which point the per-step modelling
-error in Stage II accumulates over the longer observed prefix.
+The paper evaluates three recognizers: the full **three-stage** model, a
+**simplified Boltzmann** (cost-based) formulation following prior work, and the
+existing HTN baseline of Höller et al. (2018a).
+
+The headline finding is a **crossover in observation ratio**. On short
+observation prefixes (20–40%) the three-stage estimator beats the baseline on
+top-1 accuracy and the simplified estimator on top-3/top-5; the early-observation
+gain is largest on Monroe, where top-3 accuracy at 10% observation is roughly 65%
+against 30%. From about 60% observation onward, the simplified model — whose
+assumptions match the actor's underlying behaviour — overtakes the three-stage
+estimator, and under partial observability that crossover arrives earlier.
+
+Intuitively, both share a consistency floor (inconsistent hypotheses are ruled
+out either way), so the difference lies entirely in how the *consistent* set is
+graded. Grading pays off most when that set is large, and least once observations
+have narrowed it to near a single candidate.
+
+Recognition accuracy comes at a runtime cost: roughly 23.9 s per instance against
+5.1 s for the baseline.
+
+See the paper for the full protocol and per-decile results.
+
+## Citation
+
+If you use this code, please cite:
+
+> Chenyuan Zhang, Katherine Ip, Hamid Rezatofighi, Buser Say, and Mor Vered.
+> **A Probabilistic Framework for Hierarchical Goal Recognition.**
+> In *Proceedings of the 23rd International Conference on Principles of
+> Knowledge Representation and Reasoning (KR 2026)*, Lisbon, Portugal, 2026.
+
+```bibtex
+@inproceedings{zhang2026probabilistic,
+  title     = {A Probabilistic Framework for Hierarchical Goal Recognition},
+  author    = {Zhang, Chenyuan and Ip, Katherine and Rezatofighi, Hamid
+               and Say, Buser and Vered, Mor},
+  booktitle = {Proceedings of the 23rd International Conference on Principles
+               of Knowledge Representation and Reasoning (KR 2026)},
+  year      = {2026},
+  address   = {Lisbon, Portugal},
+  eprint    = {2604.22256},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.AI}
+}
+```
+
+A preprint is available at [arXiv:2604.22256](https://arxiv.org/abs/2604.22256).
