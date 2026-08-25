@@ -107,8 +107,16 @@ respected, so a different compiler can be substituted.
 > used to be committed here was generated in a *different, larger* project (its
 > CMake cache names the source directory `goal_rec_htn` and the project
 > `pandaPIpgrRepairVerify`), and only the build output was ever copied across —
-> never the CMake configuration. Rather than reconstruct it, the four targets
-> here are compiled explicitly, which is all they need.
+> never the CMake configuration. The four estimators above need no CMake, so
+> they are compiled explicitly.
+>
+> **`prefEncoding/` cannot be rebuilt here.** Those sources are part of
+> `pandaPIpgrRepairVerify`, whose CMake project also pulled in a `verifier/`
+> subproject that is not in this repository. `pandaPIpgrRepairVerify` is
+> therefore shipped only as a prebuilt binary: editing
+> `prefEncoding/GroundPrefixEncoding.cpp` will *not* change the binary the
+> pipeline runs. To rebuild it, get the full sources from
+> [pandaPIpgrRepairVerify](https://github.com/panda-planner-dev/pandaPIpgrRepairVerify).
 
 ## Usage
 
