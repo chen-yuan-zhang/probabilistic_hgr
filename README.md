@@ -216,6 +216,14 @@ observability.
 and `p_det` is the per-step detection probability used by Stage III. The result is
 printed on a machine-readable `LIKELIHOOD_RESULT` line.
 
+The estimator finds each plan's decomposition steps in `model.psas` by task and method
+name. A line `DECOMPOSITION_MATCH observation=found/steps baseline=found/steps` reports how
+many it found, and a warning goes to stderr when some are missing: those steps then add no
+Stage I factor and no ordering constraints, so the plan scores as less probable than it is.
+This happens when a plan is scored in another grounded model than the one it was solved in,
+since the grounder compresses and renames methods per model (see
+[Which baseline plan](#which-baseline-plan)).
+
 ### Observation enforcement in HDDL, for any HTN planner
 
 `htnPrefixEncoding` compiles the observations into PANDA's grounded model, so only

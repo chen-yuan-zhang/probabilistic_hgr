@@ -130,7 +130,19 @@ void applyAction(Model* htn, unordered_set<int>& state, int action) {
 // Parse decomposition tree from planner log to get task-method pairs actually used
 // Returns map of task name -> number of alternative methods for that task
 // Also populates usedMethodIds with the actual method IDs that were used
-map<string, int> parseDecompositionTreeFromLog(const string& logFile, Model* htn, set<int>* usedMethodIds = nullptr) {
+// How many decomposition steps ("task -> method" lines) of a plan log were found in the model.
+// A step whose task or method name is not in the model is left out of Stage I and gives no
+// ordering constraints to Stage II, which makes the plan look less probable than it is. This
+// happens when a plan is scored in another grounded model than the one it was solved in: the
+// grounder compresses and renames methods differently per model.
+struct DecompositionMatch {
+    int steps = 0;
+    int found = 0;
+    vector<string> missing;  // a few examples
+};
+
+map<string, int> parseDecompositionTreeFromLog(const string& logFile, Model* htn, set<int>* usedMethodIds = nullptr,
+                                               DecompositionMatch* match = nullptr) {
     map<string, int> taskMethodCounts;
     map<int, vector<int>> taskToMethods;
     
@@ -183,6 +195,14 @@ map<string, int> parseDecompositionTreeFromLog(const string& logFile, Model* htn
                 
                 // Find this task in the model to get the number of alternative methods
                 int taskId = findTaskId(htn, taskName);
+                if (match != nullptr) {
+                    match->steps++;
+                    if (taskId >= 0 && findMethodId(htn, methodName, taskId) >= 0) {
+                        match->found++;
+                    } else if (match->missing.size() < 2) {
+                        match->missing.push_back(taskName + " -> " + methodName.substr(0, 80));
+                    }
+                }
                 if (taskId >= 0 && taskToMethods.find(taskId) != taskToMethods.end()) {
                     int numMethods = taskToMethods[taskId].size();
                     // Only count compound tasks (that have methods), not primitive actions
@@ -983,8 +1003,24 @@ int main(int argc, char* argv[]) {
     // ordering constraints leak into scoring the observed plan and vice versa.
     set<int> obsUsedMethodIds;
     set<int> baseUsedMethodIds;
-    map<string, int> obsTaskMethodCounts = parseDecompositionTreeFromLog(observationLogFile, htn, &obsUsedMethodIds);
-    map<string, int> baseTaskMethodCounts = parseDecompositionTreeFromLog(baselineLogFile, htn, &baseUsedMethodIds);
+    DecompositionMatch obsMatch, baseMatch;
+    map<string, int> obsTaskMethodCounts =
+        parseDecompositionTreeFromLog(observationLogFile, htn, &obsUsedMethodIds, &obsMatch);
+    map<string, int> baseTaskMethodCounts =
+        parseDecompositionTreeFromLog(baselineLogFile, htn, &baseUsedMethodIds, &baseMatch);
+
+    // Machine-readable: decomposition steps of each plan found in the model (found/steps).
+    cout << "DECOMPOSITION_MATCH observation=" << obsMatch.found << "/" << obsMatch.steps
+         << " baseline=" << baseMatch.found << "/" << baseMatch.steps << endl;
+    for (const auto& [label, m] : {make_pair(string("observation"), &obsMatch),
+                                   make_pair(string("baseline"), &baseMatch)}) {
+        if (m->found < m->steps) {
+            cerr << "WARNING: " << (m->steps - m->found) << " of " << m->steps << " decomposition steps of the "
+                 << label << " plan are not in the given model (e.g. " << m->missing[0]
+                 << "); their Stage I factors and ordering constraints are left out, so that plan scores as less "
+                 << "probable than it is. Score each plan in the grounded model it was solved in." << endl;
+        }
+    }
 
     cout << "Extracting ordering constraints (observation plan: " << obsUsedMethodIds.size()
          << " methods, baseline plan: " << baseUsedMethodIds.size()
