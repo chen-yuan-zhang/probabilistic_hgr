@@ -63,6 +63,30 @@ likely when explaining the observations costs it little probability mass relativ
 to what it would have done anyway. The denominator is floored at the numerator so
 that `P̂ ≤ 1`, and all arithmetic is carried in log space.
 
+### Which baseline plan
+
+A hypothesis often leaves choices open: a Kitchen menu names dishes, not the pots, pans and
+bowls they are cooked in. The denominator is the hypothesis's most probable execution without
+the observations, so the planner should make those choices itself. By default
+(`BASELINE=unconstrained`), `compute_posterior.sh` and `compute_posterior_partial.sh`
+therefore solve the `(mtlt)` problem with only the selected hypothesis left in the domain
+(`posterior_helper keep`), and then solve the observation-consistent plan again on that same
+grounded model (Step 7b). Both plans of the ratio are then scored in one model. This matters
+because the estimator finds a plan's methods, and with them its Stage I counts and Stage II
+ordering constraints, by name; the plan of Step 4 comes from the model with all remaining
+hypotheses, whose grounder-compressed method names often do not exist in a one-hypothesis
+model.
+
+`BASELINE=instantiated` restores the behaviour from before this option: the baseline keeps
+the hypothesis's subtasks as the observation-consistent plan instantiated them (so its
+containers are fixed to that plan's choice), and the plan of Step 4 is scored. On kitchen-100
+p-0003 the estimator then finds none of that plan's methods in the baseline's model, so the
+numerator is scored without its ordering constraints (Stage II −39.3, against −10.6 with them).
+
+```bash
+BASELINE=instantiated ./compute_posterior.sh <domain> <problem> <observations> <num_obs> <k>
+```
+
 ### Iterative hypothesis selection
 
 Enumerating every candidate goal is expensive, so `compute_posterior.sh` extracts
@@ -73,7 +97,8 @@ the top-`k` hypotheses with a planner in the loop, repeating `k` times:
    [Observation enforcement in HDDL](#observation-enforcement-in-hddl-for-any-htn-planner)
    for the same problem in HDDL, for other planners).
 2. Extract the hypothesis the planner selected from the solver log.
-3. Solve the unconstrained (baseline) problem for that hypothesis.
+3. Solve the unconstrained (baseline) problem for that hypothesis (see
+   [Which baseline plan](#which-baseline-plan)).
 4. Compute the normalized likelihood from the two plan logs.
 5. Remove that hypothesis from the domain and repeat.
 
@@ -112,7 +137,7 @@ The C++ estimators in this repository are:
 | `compute_normalized_likelihood.cpp` | `compute_normalized_likelihood` | three-stage estimator (kitchen) |
 | `compute_monroe.cpp`                | `compute_monroe`                | end-to-end driver for the Monroe domain |
 | `compute_posterior.cpp`             | `compute_posterior`             | normalizes likelihoods into a posterior |
-| `posterior_helper.cpp`              | `posterior_helper`              | log parsing, hypothesis extraction, MTLT rewriting |
+| `posterior_helper.cpp`              | `posterior_helper`              | log parsing, hypothesis extraction, MTLT rewriting, baseline domains (`keep`) |
 
 They share the HTN model code in `htnModel/` and `utils/`.
 

@@ -12,6 +12,9 @@
 #   5. Removing hypothesis from domain and repeating
 #
 # Usage: ./compute_posterior.sh <domain_file> <problem_file> <observation_file> <num_obs> <k_iterations>
+#
+# Environment: BASELINE=unconstrained (default) or BASELINE=instantiated chooses each
+# hypothesis's baseline (denominator) plan; see Step 6.
 ################################################################################
 
 set -e  # Exit on error
@@ -38,6 +41,12 @@ PROBLEM_FILE="$2"
 OBSERVATION_FILE="$3"
 NUM_OBS="$4"
 K_ITERATIONS="$5"
+# the baseline (denominator) plan of each hypothesis; see Step 6
+BASELINE="${BASELINE:-unconstrained}"
+if [ "$BASELINE" != "unconstrained" ] && [ "$BASELINE" != "instantiated" ]; then
+    echo "Error: BASELINE must be unconstrained or instantiated (got: $BASELINE)"
+    exit 1
+fi
 WORK_DIR="${6:-posterior_estimation_$(date +%Y%m%d_%H%M%S)}"
 
 # Check required tools
@@ -70,6 +79,7 @@ echo "  Problem:      $PROBLEM_FILE"
 echo "  Observations: $OBSERVATION_FILE"
 echo "  Num obs:      $NUM_OBS"
 echo "  K iterations: $K_ITERATIONS"
+echo "  Baseline:     $BASELINE"
 echo "  Work dir:     $WORK_DIR"
 echo ""
 
@@ -215,16 +225,40 @@ for iteration in $(seq 1 $K_ITERATIONS); do
         exit 1
     fi
     
+    # extract keeps leading '<' when the planner nests the hypothesis method in a compressed
+    # method name (e.g. "<hypothesis-11"); the method itself is named without them
+    SELECTED_HYPOTHESIS="${SELECTED_HYPOTHESIS##*<}"
+
     echo "Selected hypothesis: $SELECTED_HYPOTHESIS"
     HYPOTHESES[$iteration]="$SELECTED_HYPOTHESIS"
     
     # ========================================================================
-    # STEP 6: Create problem file with selected hypothesis as goal
+    # STEP 6: Create the baseline problem of the selected hypothesis
     # ========================================================================
-    
+    #
+    # BASELINE=unconstrained (default): the hypothesis's own best plan without observations.
+    #   The domain keeps only this hypothesis among the methods of mtlt and the problem is the
+    #   (mtlt) problem, so the planner chooses every free parameter of the hypothesis (e.g.
+    #   the Kitchen containers) itself. This is the denominator the paper defines (Sec. 3.4):
+    #   the most probable execution of the hypothesis, not aligned with the observations.
+    # BASELINE=instantiated: the hypothesis's subtasks as the observation-consistent plan of
+    #   Step 4 instantiated them, so their parameters are fixed to that plan's choices. This
+    #   was the only behaviour before the option existed.
+
     echo ""
-    echo "Step 6: Create baseline problem"
-    
+    echo "Step 6: Create baseline problem ($BASELINE)"
+
+    if [ "$BASELINE" = "unconstrained" ]; then
+    BASELINE_DOMAIN="${ITER_PREFIX}_baseline_domain.hddl"
+    if ! ./posterior_helper keep "${ITER_PREFIX}_domain.hddl" "$SELECTED_HYPOTHESIS" \
+        "$BASELINE_DOMAIN" > /dev/null 2>&1; then
+        echo "Failed to create the baseline domain of $SELECTED_HYPOTHESIS"
+        exit 1
+    fi
+    cp "$PROBLEM_MTLT" "${ITER_PREFIX}_baseline_problem.hddl"
+    else
+    BASELINE_DOMAIN="${ITER_PREFIX}_domain.hddl"
+
     # Extract instantiated subtasks directly from the observation-enforcing log
     SUBTASKS=$(./posterior_helper instantiated "${ITER_PREFIX}_obs.pgr.log" 2>/dev/null || true)
 
@@ -248,6 +282,7 @@ for iteration in $(seq 1 $K_ITERATIONS); do
             exit 1
         fi
     fi
+    fi
     
     if [ $? -ne 0 ]; then
         echo "Failed to create baseline problem"
@@ -264,7 +299,7 @@ for iteration in $(seq 1 $K_ITERATIONS); do
     echo "Step 7: Solve baseline problem"
     
     # Parse and ground baseline
-    ./pandaPIparser "${ITER_PREFIX}_domain.hddl" "${ITER_PREFIX}_baseline_problem.hddl" \
+    ./pandaPIparser "$BASELINE_DOMAIN" "${ITER_PREFIX}_baseline_problem.hddl" \
         "${ITER_PREFIX}_baseline_parsed.htn" > "${ITER_PREFIX}_baseline_parse.log" 2>&1
     
     if [ $? -ne 0 ]; then
@@ -300,14 +335,43 @@ for iteration in $(seq 1 $K_ITERATIONS); do
     fi
     
     echo "Baseline planning successful"
-    
+
+    # ========================================================================
+    # STEP 7b (BASELINE=unconstrained): numerator plan on the baseline's model
+    # ========================================================================
+    #
+    # The likelihood program finds a plan's methods in the grounded model by name (for
+    # Stage I and the ordering constraints of Stage II). The plan of Step 4 comes from the
+    # model with all remaining hypotheses, whose grounder-compressed method names often do
+    # not exist in the baseline's model of one hypothesis, so it is solved again here on that
+    # model with the same observations: both plans of the ratio then share one grounded model.
+    # If this does not give a plan, the plan of Step 4 is used.
+
+    NUMERATOR_LOG="${ITER_PREFIX}_obs.pgr.log"
+    if [ "$BASELINE" = "unconstrained" ]; then
+        echo ""
+        echo "Step 7b: Observation-consistent plan on the baseline's grounded model"
+        rm -f "$WORK_DIR"/observations.txt-*.pgr
+        "./htnPrefixEncoding" pgrpo "${ITER_PREFIX}_baseline_grounded.psas" \
+            "$WORK_DIR/observations.txt" $NUM_OBS > "${ITER_PREFIX}_numerator_gen.log" 2>&1
+        NUMERATOR_PGR=$(ls "$WORK_DIR"/observations.txt-*.pgr 2>/dev/null | head -1)
+        if [ -n "$NUMERATOR_PGR" ]; then
+            mv "$NUMERATOR_PGR" "${ITER_PREFIX}_numerator.pgr"
+            ./pplanner "${ITER_PREFIX}_numerator.pgr" > "${ITER_PREFIX}_numerator.log" 2>&1
+            if grep -q "Status: Solved" "${ITER_PREFIX}_numerator.log"; then
+                NUMERATOR_LOG="${ITER_PREFIX}_numerator.log"
+            fi
+        fi
+        echo "  Numerator plan: $NUMERATOR_LOG"
+    fi
+
     # ========================================================================
     # STEP 8: Compute normalized likelihood
     # ========================================================================
     
     echo ""
     echo "Step 8: Compute normalized likelihood"
-    echo "  Using numerator plan from Step 4: ${ITER_PREFIX}_obs.pgr.log"
+    echo "  Using numerator plan: $NUMERATOR_LOG"
     echo "  Using denominator plan from Step 7: ${ITER_PREFIX}_baseline.log"
     echo "  Using baseline grounded model: ${ITER_PREFIX}_baseline_grounded.psas"
     
@@ -320,7 +384,7 @@ for iteration in $(seq 1 $K_ITERATIONS); do
     if [ -f "./compute_normalized_likelihood" ]; then
         ./compute_normalized_likelihood \
             "${ITER_PREFIX}_baseline_grounded.psas" \
-            "${ITER_PREFIX}_obs.pgr.log" \
+            "$NUMERATOR_LOG" \
             "${ITER_PREFIX}_baseline.log" \
             1.0 $NUM_OBS 1 0.9 | tee "${ITER_PREFIX}_likelihood.txt"
         

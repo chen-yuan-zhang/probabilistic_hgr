@@ -3,13 +3,14 @@
  * 
  * Provides utilities for iterative posterior estimation:
  * 1. Extract hypothesis selections from planner logs
- * 2. Manipulate HDDL domain files (remove hypotheses)
+ * 2. Manipulate HDDL domain files (remove hypotheses, or keep only one)
  * 3. Create problem files with specific goals
  * 4. Compute normalized posterior probabilities
- * 
+ *
  * Usage:
  *   ./posterior_helper extract <log_file>
  *   ./posterior_helper remove <domain_file> <hypothesis> <output_file>
+ *   ./posterior_helper keep <domain_file> <hypothesis> <output_file>
  *   ./posterior_helper problem <template> <goal_task> <output_file>
  *   ./posterior_helper normalize <hyp1:lik1> <hyp2:lik2> ...
  */
@@ -346,7 +347,86 @@ string extractHypothesisFromLog(const string& logFile) {
 // DOMAIN MANIPULATION
 // ============================================================================
 
-bool removeHypothesisFromDomain(const string& domainFile, 
+// Keep only one method of the dummy top-level task mtlt: every other method whose task is
+// (mtlt) is commented out. This is the domain of a hypothesis's unconstrained baseline: solved
+// from the (mtlt) problem, the planner chooses every free parameter of the hypothesis (e.g. the
+// Kitchen containers) itself, instead of taking those of the observation-consistent plan.
+bool keepOnlyHypothesis(const string& domainFile,
+                        const string& hypothesis,
+                        const string& outputFile) {
+    ifstream inFile(domainFile);
+    if (!inFile.is_open()) {
+        cerr << "Error: Cannot open domain file: " << domainFile << endl;
+        return false;
+    }
+    vector<string> lines;
+    string line;
+    while (getline(inFile, line)) {
+        lines.push_back(line);
+    }
+    inFile.close();
+
+    vector<string> outputLines;
+    int kept = 0;
+    size_t i = 0;
+    while (i < lines.size()) {
+        const string& first = lines[i];
+        size_t start = first.find("(:method");
+        size_t comment = first.find(';');
+        if (start == string::npos || (comment != string::npos && comment < start)) {
+            outputLines.push_back(first);
+            i++;
+            continue;
+        }
+        // the whole method block: balanced parentheses from "(:method", comments ignored
+        vector<string> block;
+        int depth = 0;
+        size_t j = i;
+        do {
+            const string& l = lines[j];
+            for (size_t c = (j == i ? start : 0); c < l.size() && l[c] != ';'; c++) {
+                if (l[c] == '(') depth++;
+                else if (l[c] == ')') depth--;
+            }
+            block.push_back(l);
+            j++;
+        } while (j < lines.size() && depth > 0);
+
+        string name = trim(first.substr(start + 8));
+        name = name.substr(0, name.find_first_of(" \t()"));
+        string compact;
+        for (const string& b : block) {
+            for (size_t c = 0; c < b.size() && b[c] != ';'; c++) {
+                if (!isspace(static_cast<unsigned char>(b[c]))) compact += b[c];
+            }
+        }
+        bool ofMtlt = compact.find(":task(mtlt)") != string::npos;
+        if (ofMtlt && name != hypothesis) {
+            for (const string& b : block) outputLines.push_back(";; REMOVED: " + b);
+        } else {
+            if (ofMtlt) kept++;
+            for (const string& b : block) outputLines.push_back(b);
+        }
+        i = j;
+    }
+    if (kept != 1) {
+        cerr << "Error: found " << kept << " methods of mtlt named " << hypothesis << endl;
+        return false;
+    }
+
+    ofstream outFile(outputFile);
+    if (!outFile.is_open()) {
+        cerr << "Error: Cannot write to output file: " << outputFile << endl;
+        return false;
+    }
+    for (const string& outLine : outputLines) {
+        outFile << outLine << "\n";
+    }
+    outFile.close();
+    return true;
+}
+
+bool removeHypothesisFromDomain(const string& domainFile,
                                 const string& hypothesis,
                                 const string& outputFile) {
     ifstream inFile(domainFile);
@@ -866,6 +946,9 @@ void printUsage(const char* progName) {
     cout << endl;
     cout << "  " << progName << " remove <domain_file> <hypothesis> <output_file>" << endl;
     cout << "      Remove hypothesis from domain file" << endl;
+    cout << "  " << progName << " keep <domain_file> <hypothesis> <output_file>" << endl;
+    cout << "      Keep only this hypothesis among the methods of mtlt (the domain of its" << endl;
+    cout << "      unconstrained baseline, solved from the (mtlt) problem)" << endl;
     cout << endl;
     cout << "  " << progName << " problem <template> <goal_task> <output_file>" << endl;
     cout << "      Create problem file with specified goal task" << endl;
@@ -979,6 +1062,24 @@ int main(int argc, char* argv[]) {
         }
     }
     
+    // ========================================================================
+    // KEEP ONLY ONE HYPOTHESIS (domain of its unconstrained baseline)
+    // ========================================================================
+
+    else if (command == "keep") {
+        if (argc < 5) {
+            cerr << "Usage: " << argv[0] << " keep <domain_file> <hypothesis> <output_file>" << endl;
+            return 1;
+        }
+        if (keepOnlyHypothesis(argv[2], argv[3], argv[4])) {
+            cout << "Kept only " << argv[3] << " among the methods of mtlt" << endl;
+            cout << "Output written to: " << argv[4] << endl;
+            return 0;
+        }
+        cerr << "Error: Failed to keep hypothesis" << endl;
+        return 1;
+    }
+
     // ========================================================================
     // CREATE PROBLEM WITH GOAL
     // ========================================================================
