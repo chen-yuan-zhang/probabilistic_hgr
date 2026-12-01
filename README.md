@@ -87,6 +87,11 @@ numerator is scored without its ordering constraints (Stage II −39.3, against 
 BASELINE=instantiated ./compute_posterior.sh <domain> <problem> <observations> <num_obs> <k>
 ```
 
+`compute_monroe` does the same re-solve (its step 6b). A Monroe goal names its arguments,
+so its baseline was already the goal's own plan; but the plan of its step 3 comes from the
+model with all goals, and on monroe-100 p-0035 two of its five decomposition steps were not
+found in the baseline's model (the likelihood happened not to change there).
+
 ### Iterative hypothesis selection
 
 Enumerating every candidate goal is expensive, so `compute_posterior.sh` extracts

@@ -911,6 +911,53 @@ int step_6(){
 
 
 
+// Step 6b: the observation-consistent plan of the selected hypothesis, solved again on the
+// baseline's grounded model. The plan of step 3 comes from the model with all hypotheses (tlt),
+// whose grounder-compressed method names are partly missing from the baseline's model (one goal
+// task); the likelihood estimator finds a plan's steps by name and leaves out those it cannot
+// find (their Stage I factors and ordering constraints). If this gives no plan, step 7 scores
+// the plan of step 3.
+string numerator_plan_log = "";
+
+int step_6b(bool is_full_observation, bool is_full_obs) {
+    numerator_plan_log = "";
+    string prefix = save_dir + to_string(curr_iteration);
+    // the encoder writes its output next to the observation file: encode a copy in save_dir
+    string obs_copy = prefix + "_numerator_obs.txt";
+    system(("cp \"" + obs_file + "\" \"" + obs_copy + "\"").c_str());
+    char num_obs_padded[4];
+    snprintf(num_obs_padded, sizeof(num_obs_padded), "%03d", stoi(num_obs_str));
+    string generated = obs_copy + "-" + string(num_obs_padded) + ".pgr";
+    string generated_full = obs_copy + "-full.pgr";
+    remove(generated.c_str());
+    remove(generated_full.c_str());
+    system(("./htnPrefixEncoding \"" + string(is_full_observation ? "pgrfo" : "pgrpo") + "\" \"" + prefix +
+            baseline_grounded_psas_suffix + "\" \"" + obs_copy + "\" " + num_obs_str + " > \"" + prefix +
+            "_numerator_gen.log\" 2>&1").c_str());
+    string pgr;
+    if (ifstream(generated).good()) {
+        pgr = generated;
+    } else if (is_full_obs && ifstream(generated_full).good()) {
+        pgr = generated_full;
+    } else {
+        return 0;
+    }
+    const char* tn_env = getenv("MONROE_OBS_T");
+    string obs_t = tn_env ? tn_env : "600";
+    string log = prefix + "_numerator.log";
+    system(("./pplanner -t " + obs_t + " \"" + pgr + "\" > \"" + log + "\" 2>&1").c_str());
+    ifstream in(log);
+    stringstream text;
+    text << in.rdbuf();
+    if (text.str().find("Status: Solved") != string::npos) {
+        numerator_plan_log = log;
+    }
+    #ifdef DEBUG
+    cout << "Step 6b: numerator plan " << (numerator_plan_log.empty() ? "of step 3" : numerator_plan_log) << endl;
+    #endif
+    return 0;
+}
+
 // Calculate likelihood of the hypothesis based on the observation plan and baseline plan, and save to file
 int step_7(){
     #ifdef DEBUG
@@ -923,7 +970,8 @@ int step_7(){
     #endif
     
     string baseline_grounded_psas_file = save_dir + to_string(curr_iteration) + baseline_grounded_psas_suffix;
-    string obs_plan_log = save_dir + to_string(curr_iteration) + "_obs_pgr" + ".log";
+    string obs_plan_log = numerator_plan_log.empty() ? save_dir + to_string(curr_iteration) + "_obs_pgr" + ".log"
+                                                     : numerator_plan_log;  // step 6b
     string baseline_plan_log = save_dir + to_string(curr_iteration) + "_baseline.log";
     string likelihood_file = save_dir + to_string(curr_iteration) + "_likelihoods.txt";
     int plan_ret = system(("./compute_normalized_likelihood \"" + baseline_grounded_psas_file + "\" \"" + obs_plan_log + "\" \"" + baseline_plan_log + "\" >> " + likelihood_file + " 2>&1").c_str());
@@ -1068,7 +1116,10 @@ void run_all_steps(bool is_all_obs){
     
     // Step 6: Solve the baseline (unconstrained) problem
     step_6();
-    
+
+    // Step 6b: the observation-consistent plan again, on the baseline's grounded model
+    step_6b(true, is_all_obs);
+
     // Step 7: Calculate likelihood of the hypothesis based on the observation plan and baseline plan
     step_7();
     
@@ -1185,11 +1236,12 @@ int main(int argc, char* argv[]) {
         }
         if (step_5() != 0) break;
         if (step_6() != 0) break;
+        step_6b(!partial_mode, stoi(num_obs_str) == num_predicates);
         step_7();
         step_8();
 
-        
-        
+
+
         auto end_time = chrono::high_resolution_clock::now();
         auto duration = chrono::duration_cast<chrono::seconds>(end_time - start_time).count();
         time_per_iteration[curr_iteration] = duration;
