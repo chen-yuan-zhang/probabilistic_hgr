@@ -68,7 +68,10 @@ that `P̂ ≤ 1`, and all arithmetic is carried in log space.
 Enumerating every candidate goal is expensive, so `compute_posterior.sh` extracts
 the top-`k` hypotheses with a planner in the loop, repeating `k` times:
 
-1. Solve the observation-enforcing PGR problem over the remaining hypotheses.
+1. Solve the observation-enforcing PGR problem over the remaining hypotheses (with
+   `pplanner` on the ground encoding; see
+   [Observation enforcement in HDDL](#observation-enforcement-in-hddl-for-any-htn-planner)
+   for the same problem in HDDL, for other planners).
 2. Extract the hypothesis the planner selected from the solver log.
 3. Solve the unconstrained (baseline) problem for that hypothesis.
 4. Compute the normalized likelihood from the two plan logs.
@@ -188,6 +191,56 @@ observability.
 and `p_det` is the per-step detection probability used by Stage III. The result is
 printed on a machine-readable `LIKELIHOOD_RESULT` line.
 
+### Observation enforcement in HDDL, for any HTN planner
+
+`htnPrefixEncoding` compiles the observations into PANDA's grounded model, so only
+PANDA's `pplanner` can solve the observation-enforcing problem.
+`lifted_encoding/hddl_pgr.py` writes the same problem as an ordinary HDDL domain and
+problem, so any HDDL planner can solve it, and maps the planner's plan back to the
+original domain. It needs only Python 3.7 or newer.
+
+```bash
+python3 lifted_encoding/hddl_pgr.py encode domain.hddl problem.hddl observations.txt \
+    obs_domain.hddl obs_problem.hddl [--num-obs N] [--mode pgrpo|pgrfo]
+<HTN planner> obs_domain.hddl obs_problem.hddl > plan.txt      # IPC 2020 plan format
+python3 lifted_encoding/hddl_pgr.py decode plan.txt original_plan.txt
+python3 lifted_encoding/hddl_pgr.py check original_plan.txt observations.txt [--mode pgrpo|pgrfo]
+python3 lifted_encoding/hddl_pgr.py hypothesis original_plan.txt   # the method chosen for mtlt
+```
+
+`observations.txt` has the format `htnPrefixEncoding` reads, e.g. `(add oil pan1)(roast oil pan1)`.
+With PANDA, convert the engine's output with `pandaPIparser -c` before `decode`.
+
+The construction is that of Höller et al. (2018a, Sec. IV-B), written over lifted
+actions:
+
+| Höller et al. (2018a) | `hddl_pgr.py` |
+|---|---|
+| facts `l_0 … l_m`, with `l_0` initially true | `(pgr-done ?i)` over the objects `pgr-i0 … pgr-i<m-1>` and the constant `pgr-end`, ordered by `(pgr-next ?i ?j)` |
+| a copy `o'_k` of each observed action, which needs `l_{k-1}` and turns it into `l_k` | one action `pgr-observed-<a>` per observed action name `a`, with `a`'s parameters, preconditions and effects plus `(pgr-obs-<a> ?i <args>)`, `(pgr-done ?i)` and `(pgr-next ?i ?j)`; it moves the counter from `?i` to `?j`. The problem's static facts `(pgr-obs-<a> pgr-i<k-1> <arguments of o_k>)` make its groundings exactly the copies `o'_k` |
+| a final task `t_G` that needs `l_m`, after the goal task | the action `pgr-all-observed`, after all tasks of the problem's task network (`--end goal` puts `(pgr-done pgr-end)` into `:goal` instead) |
+| a new abstract task per action, with one method to the action and one to each of its copies, in place of the action in every method | `pgr-do-<a>`, with the methods `pgr-do-<a>-unobserved` and `pgr-do-<a>-observed`; only observed action names are wrapped, as in `htnPrefixEncoding` (`--wrap-all` wraps every action) |
+| full observability: every original action also needs `l_m` | `--mode pgrfo` (`--unobservable a,b` exempts actions that are never observed) |
+
+Every plan of the encoded problem contains the observations in order (under `pgrfo`, as
+its first actions), and every plan of the original problem that does corresponds to one
+of them (Theorem 1 of Höller et al. 2018a). `decode` turns the copies back into the
+observed actions and removes the wrapper tasks and the final check, so the decoded plan
+verifies against the original files with `pandaPIparser -v`. A planner may place
+`pgr-all-observed` before unobserved actions that follow the last observation, although
+the problem orders it last (PANDA's SAT planner often does so with actions that have no
+precondition); the decoded plan is not affected, since the check can only run once every
+observation has been matched.
+
+`smoke/lifted_encoding.sh` checks all of this on kitchen-100 p-0003 with the shipped
+binaries, including a problem whose observations the goal cannot produce. The binaries
+must be executable (`chmod +x pandaPIparser pandaPIgrounder pplanner`), or `TOOLS=dir`
+points the script at executable copies.
+
+The rest of the pipeline (`posterior_helper`, `compute_normalized_likelihood`) still reads
+`pplanner` logs, whose action names are those of PANDA's grounded model (`add[oil,pan1]`).
+A plan from another planner must be converted to that form before it can be scored there.
+
 ### Full benchmark sweeps
 
 ```bash
@@ -225,13 +278,15 @@ main.cpp                  pandaPIpgrRepairVerify entry point (upstream)
 pandaPI* / pplanner       prebuilt PANDA toolchain (Linux x86-64)
 htnModel/                 HTN model and progression network
 prefEncoding/             ground prefix encoding for observation enforcement
+lifted_encoding/          the same encoding in HDDL, for any HTN planner (hddl_pgr.py)
 verifier/                 TO plan verifier (upstream, vendored)
 utils/                    shared data structures
 benchmarks/               kitchen-100 and monroe-100 suites
 figures/                  accuracy plots, binned results (CSV), plot.py
 example-pgr/              minimal PGR invocation examples
 example-verify/           plan-verification example
-smoke/                    small end-to-end and estimator-comparison checks
+smoke/                    small end-to-end and estimator-comparison checks,
+                          and lifted_encoding.sh for lifted_encoding/
 ```
 
 ## Results
