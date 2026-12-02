@@ -12,6 +12,11 @@
  * probable as the baseline execution.
  * 
  * Usage: ./compute_normalized_likelihood <model.psas> <observation_plan_log> <baseline_plan_log> [alpha] [num_obs] [full_obs] [p_det]
+ *
+ * Both plans are scored as the planner returned them (paper, Sec. 4.1), and the denominator is
+ * floored at the numerator's Stage I + II so the ratio stays at most 1 (Tier 1). LIKELIHOOD_TIERS=1
+ * in the environment also switches on Tiers 2 and 3, which reorder the plans toward the most
+ * probable executions (see main).
  */
 
 #include <iostream>
@@ -26,6 +31,10 @@
 #include <cmath>
 #include <climits>
 #include <iomanip>
+#include <cstdlib>
+#include <functional>
+#include <numeric>
+#include <tuple>
 #include "htnModel/Model.h"
 
 using namespace std;
@@ -34,50 +43,6 @@ using namespace progression;
 // ============================================================================
 // UTILITY FUNCTIONS (from compute_full_likelihood.cpp)
 // ============================================================================
-
-// Parse plan from log file
-vector<string> parsePlanFromLog(const string& logFile) {
-    vector<string> plan;
-    ifstream file(logFile);
-    if (!file.is_open()) {
-        cerr << "Error: Cannot open log file: " << logFile << endl;
-        return plan;
-    }
-
-    string line;
-    bool inPlanSection = false;
-    
-    while (getline(file, line)) {
-        if (line.find("==>") != string::npos) {
-            inPlanSection = true;
-            continue;
-        }
-        
-        if (line.find("<==") != string::npos || line.find("root ") == 0) {
-            break;
-        }
-        
-        if (inPlanSection) {
-            if (line.find("<abs>") != string::npos || line.find("->") != string::npos) {
-                continue;
-            }
-            
-            size_t spacePos = line.find(' ');
-            if (spacePos != string::npos) {
-                string actionPart = line.substr(spacePos + 1);
-                size_t start = actionPart.find_first_not_of(" \t");
-                size_t end = actionPart.find_last_not_of(" \t\r\n");
-                if (start != string::npos && end != string::npos) {
-                    string action = actionPart.substr(start, end - start + 1);
-                    if (action.find("->") == string::npos && !action.empty()) {
-                        plan.push_back(action);
-                    }
-                }
-            }
-        }
-    }
-    return plan;
-}
 
 // Find task ID by name
 int findTaskId(Model* htn, const string& name) {
@@ -91,16 +56,6 @@ int findTaskId(Model* htn, const string& name) {
         string taskLower = htn->taskNames[i];
         transform(taskLower.begin(), taskLower.end(), taskLower.begin(), ::tolower);
         if (taskLower == lower) return i;
-    }
-    return -1;
-}
-
-// Helper to find method ID by name and decomposed task
-int findMethodId(Model* htn, const string& methodName, int taskId) {
-    for (int m = 0; m < htn->numMethods; m++) {
-        if (htn->decomposedTask[m] == taskId && htn->methodNames[m] == methodName) {
-            return m;
-        }
     }
     return -1;
 }
@@ -127,9 +82,14 @@ void applyAction(Model* htn, unordered_set<int>& state, int action) {
     }
 }
 
-// Parse decomposition tree from planner log to get task-method pairs actually used
-// Returns map of task name -> number of alternative methods for that task
-// Also populates usedMethodIds with the actual method IDs that were used
+// findTaskId is a linear scan; plan trees look up the same names many times
+int findTaskIdCached(Model* htn, const string& name) {
+    static map<string, int> cache;
+    auto it = cache.find(name);
+    if (it != cache.end()) return it->second;
+    return cache[name] = findTaskId(htn, name);
+}
+
 // How many decomposition steps ("task -> method" lines) of a plan log were found in the model.
 // A step whose task or method name is not in the model is left out of Stage I and gives no
 // ordering constraints to Stage II, which makes the plan look less probable than it is. This
@@ -141,100 +101,289 @@ struct DecompositionMatch {
     vector<string> missing;  // a few examples
 };
 
-map<string, int> parseDecompositionTreeFromLog(const string& logFile, Model* htn, set<int>* usedMethodIds = nullptr,
-                                               DecompositionMatch* match = nullptr) {
-    map<string, int> taskMethodCounts;
-    map<int, vector<int>> taskToMethods;
-    
-    // First, build the full task-to-methods mapping from the model
-    for (int m = 0; m < htn->numMethods; m++) {
-        int taskId = htn->decomposedTask[m];
-        taskToMethods[taskId].push_back(m);
-    }
-    
+// A plan as the planner wrote it: the primitive steps in execution order ("ID ACTION" after
+// "==>") and the decomposition tree ("ID TASK -> METHOD CHILD-IDS" after "root").
+struct PlanLog {
+    struct Node {
+        string task, method;
+        vector<int> children;
+    };
+    vector<int> stepIds;        // log ids of the primitive steps, in plan order
+    map<int, string> primitive; // log id -> action name
+    map<int, Node> abstract;    // log id -> how that abstract task was decomposed
+};
+
+PlanLog parsePlanLog(const string& logFile) {
+    PlanLog log;
     ifstream file(logFile);
     if (!file.is_open()) {
-        cerr << "Warning: Cannot open log file: " << logFile << endl;
-        return taskMethodCounts;
+        cerr << "Error: Cannot open log file: " << logFile << endl;
+        return log;
     }
-    
     string line;
-    bool inDecompTree = false;
-    
+    int section = 0;  // 0 before "==>", 1 the plan's steps, 2 the decomposition tree
     while (getline(file, line)) {
-        // Look for start of decomposition tree
-        if (line.find("root 0") != string::npos) {
-            inDecompTree = true;
+        if (section == 0) {
+            if (line.find("==>") != string::npos) section = 1;
             continue;
         }
-        
-        // Look for end of decomposition tree
-        if (inDecompTree && line.find("<==") != string::npos) {
-            break;
+        if (line.find("<==") != string::npos) break;
+        if (line.rfind("root", 0) == 0) {
+            section = 2;
+            continue;
         }
-        
-        // Parse decomposition lines: "ID TASK -> METHOD ..."
-        if (inDecompTree && line.find(" -> ") != string::npos) {
-            // Extract task name (between first space and " -> ")
-            size_t firstSpace = line.find(' ');
-            size_t arrow = line.find(" -> ");
-            
-            if (firstSpace != string::npos && arrow != string::npos && arrow > firstSpace) {
-                string taskName = line.substr(firstSpace + 1, arrow - firstSpace - 1);
-                
-                // Skip abstract action markers and method preconditions
-                if (taskName.find("<abs>") == 0 || taskName.find("__method_precondition") == 0) {
-                    continue;
-                }
-                
-                // Extract method name (after " -> ")
-                size_t methodStart = arrow + 4;
-                size_t methodEnd = line.find(' ', methodStart);
-                if (methodEnd == string::npos) methodEnd = line.length();
-                string methodName = line.substr(methodStart, methodEnd - methodStart);
-                
-                // Find this task in the model to get the number of alternative methods
-                int taskId = findTaskId(htn, taskName);
-                if (match != nullptr) {
-                    match->steps++;
-                    if (taskId >= 0 && findMethodId(htn, methodName, taskId) >= 0) {
-                        match->found++;
-                    } else if (match->missing.size() < 2) {
-                        match->missing.push_back(taskName + " -> " + methodName.substr(0, 80));
-                    }
-                }
-                if (taskId >= 0 && taskToMethods.find(taskId) != taskToMethods.end()) {
-                    int numMethods = taskToMethods[taskId].size();
-                    // Only count compound tasks (that have methods), not primitive actions
-                    if (numMethods > 0) {
-                        taskMethodCounts[taskName] = numMethods;
-                        
-                        // Track which method was actually used
-                        if (usedMethodIds != nullptr) {
-                            int usedMethodId = findMethodId(htn, methodName, taskId);
-                            if (usedMethodId >= 0) {
-                                usedMethodIds->insert(usedMethodId);
-                            }
-                        }
-                    }
+        stringstream ss(line);
+        int id;
+        string name;
+        if (!(ss >> id >> name)) continue;
+        if (section == 1) {
+            if (line.find("<abs>") != string::npos || line.find("->") != string::npos) continue;
+            log.stepIds.push_back(id);
+            log.primitive[id] = name;
+        } else {
+            string arrow, method;
+            if (!(ss >> arrow >> method) || arrow != "->") continue;
+            PlanLog::Node node{name, method, {}};
+            int child;
+            while (ss >> child) node.children.push_back(child);
+            log.abstract[id] = node;
+        }
+    }
+    return log;
+}
+
+// The plan's primitive network N = <L, alpha, <> of the paper (Sec. 3.1-3.2): one node per plan
+// step, ordered as the methods the plan applied order their subtasks. The orderings are attached
+// to the steps each method application produced, not to action names: two dishes that both
+// claim pot2 give two steps claim[pot2], and the first dish's release[pot2] waits only for the
+// first claim.
+struct PlanSteps {
+    vector<int> action;               // ground action of each step, in the planner's order
+    vector<vector<int>> preds;        // direct predecessors of each step (step indices)
+    vector<pair<string, int>> applied;// (task, |M(task)|) per method application, for Stage I
+    int technical = 0;                // "__" steps, projected out (see main)
+    int constraints = 0;              // ordered step pairs
+    int unmatched = 0;                // applications whose ground method could not be identified
+    vector<string> unmatchedExamples;
+    DecompositionMatch match;
+};
+
+// Positions of a method's subtasks in an order its ordering allows (ties: position)
+vector<int> topologicalRank(Model* htn, int m) {
+    int k = htn->numSubTasks[m];
+    vector<int> indegree(k, 0), rank(k, 0);
+    vector<vector<int>> after(k);
+    for (int i = 0; i < htn->numOrderings[m]; i += 2) {
+        after[htn->ordering[m][i]].push_back(htn->ordering[m][i + 1]);
+        indegree[htn->ordering[m][i + 1]]++;
+    }
+    set<int> ready;
+    for (int i = 0; i < k; i++) if (indegree[i] == 0) ready.insert(i);
+    int next = 0;
+    while (!ready.empty()) {
+        int i = *ready.begin();
+        ready.erase(ready.begin());
+        rank[i] = next++;
+        for (int j : after[i]) if (--indegree[j] == 0) ready.insert(j);
+    }
+    for (int i = 0; i < k; i++) if (indegree[i] > 0) rank[i] = next++;  // cyclic orderings: keep going
+    return rank;
+}
+
+bool buildPlanSteps(Model* htn, const PlanLog& log, const string& label, PlanSteps& out) {
+    static map<int, vector<int>> methodsOf;  // task -> its methods
+    if (methodsOf.empty()) {
+        for (int m = 0; m < htn->numMethods; m++) methodsOf[htn->decomposedTask[m]].push_back(m);
+    }
+
+    // Steps: the plan's actions in order, technical "__" steps projected out. Fail loudly on
+    // an unmapped action name: silently dropping it would shift the plan.
+    map<int, int> stepOf;  // log id -> step index, -1 for a technical step
+    for (int id : log.stepIds) {
+        const string& name = log.primitive.at(id);
+        if (name.rfind("__", 0) == 0) {
+            out.technical++;
+            stepOf[id] = -1;
+            continue;
+        }
+        int a = findTaskIdCached(htn, name);
+        if (a < 0) {
+            cerr << "ERROR: action \"" << name << "\" from " << label << " plan log not found in model" << endl;
+            return false;
+        }
+        if (a >= htn->numActions) {
+            cerr << "ERROR: \"" << name << "\" from " << label << " plan log is not a primitive action" << endl;
+            return false;
+        }
+        stepOf[id] = out.action.size();
+        out.action.push_back(a);
+    }
+    out.preds.assign(out.action.size(), {});
+
+    // The observation-enforcing compilation wraps an observed action in an abstract task
+    // "<abs>ACTION -> _!<method2prefK>ACTION ID"; the original model has the action itself there.
+    auto resolve = [&](int id) {
+        for (int guard = 0; guard < 64; guard++) {
+            auto it = log.abstract.find(id);
+            if (it == log.abstract.end() || it->second.task.rfind("<abs>", 0) != 0 ||
+                it->second.children.size() != 1) {
+                return id;
+            }
+            id = it->second.children[0];
+        }
+        return id;
+    };
+    auto taskOf = [&](int id) {
+        auto p = log.primitive.find(id);
+        if (p != log.primitive.end()) return findTaskIdCached(htn, p->second);
+        auto a = log.abstract.find(id);
+        return a != log.abstract.end() ? findTaskIdCached(htn, a->second.task) : -1;
+    };
+    map<int, vector<int>> descMemo;  // log id -> the steps below it, in plan order
+    function<const vector<int>&(int)> desc = [&](int id) -> const vector<int>& {
+        auto memo = descMemo.find(id);
+        if (memo != descMemo.end()) return memo->second;
+        vector<int> steps;
+        auto p = stepOf.find(id);
+        if (p != stepOf.end()) {
+            if (p->second >= 0) steps.push_back(p->second);
+        } else {
+            auto a = log.abstract.find(id);
+            if (a != log.abstract.end()) {
+                for (int c : a->second.children) {
+                    const vector<int>& d = desc(resolve(c));
+                    steps.insert(steps.end(), d.begin(), d.end());
                 }
             }
         }
+        sort(steps.begin(), steps.end());
+        return descMemo[id] = steps;
+    };
+    // Does the plan respect every ordering of method m when slot[k] is the child at position k?
+    auto consistent = [&](int m, const vector<int>& slot) {
+        for (int i = 0; i < htn->numOrderings[m]; i += 2) {
+            const vector<int>& before = desc(slot[htn->ordering[m][i]]);
+            const vector<int>& after = desc(slot[htn->ordering[m][i + 1]]);
+            if (!before.empty() && !after.empty() && before.back() > after.front()) return false;
+        }
+        return true;
+    };
+
+    for (const auto& [id, node] : log.abstract) {
+        if (node.task.rfind("<abs>", 0) == 0 || node.task.rfind("__method_precondition", 0) == 0) continue;
+        int taskId = findTaskIdCached(htn, node.task);
+        out.match.steps++;
+        vector<int> named;
+        if (taskId >= 0) {
+            for (int m : methodsOf[taskId]) if (htn->methodNames[m] == node.method) named.push_back(m);
+        }
+        if (!named.empty()) {
+            out.match.found++;
+        } else if (out.match.missing.size() < 2) {
+            out.match.missing.push_back(node.task + " -> " + node.method.substr(0, 80));
+        }
+        if (taskId >= 0 && !methodsOf[taskId].empty()) {
+            out.applied.push_back({node.task, (int)methodsOf[taskId].size()});
+        }
+        if (named.empty()) continue;
+
+        // The ground method: methods of one name differ in the variables their task does not
+        // bind (a helper bowl, the cook of a step), so pick the one whose subtasks are the
+        // children's tasks.
+        vector<int> kids, kidTask;
+        for (int c : node.children) {
+            kids.push_back(resolve(c));
+            kidTask.push_back(taskOf(kids.back()));
+        }
+        vector<int> wanted = kidTask;
+        sort(wanted.begin(), wanted.end());
+        int method = -1;
+        for (int m : named) {
+            vector<int> st(htn->subTasks[m], htn->subTasks[m] + htn->numSubTasks[m]);
+            sort(st.begin(), st.end());
+            if (st == wanted) {
+                method = m;
+                break;
+            }
+        }
+        if (method < 0) {
+            out.unmatched++;
+            if (out.unmatchedExamples.size() < 2) out.unmatchedExamples.push_back(node.task + " -> " + node.method.substr(0, 80));
+            continue;
+        }
+
+        // Children to subtask positions. Children with the same task are interchangeable for the
+        // subtask list but not for the ordering: first try them in plan order against the
+        // positions in an order the method allows, then every permutation of such groups,
+        // keeping the first assignment the plan respects (a valid plan always has one).
+        vector<int> rank = topologicalRank(htn, method);
+        map<int, vector<int>> positions, children;  // task -> subtask positions / children
+        for (int k = 0; k < htn->numSubTasks[method]; k++) positions[htn->subTasks[method][k]].push_back(k);
+        for (size_t c = 0; c < kids.size(); c++) children[kidTask[c]].push_back(kids[c]);
+        vector<vector<int>*> groups;
+        for (auto& [task, pos] : positions) {
+            sort(pos.begin(), pos.end(), [&](int a, int b) { return rank[a] < rank[b]; });
+            vector<int>& ch = children[task];
+            stable_sort(ch.begin(), ch.end(), [&](int a, int b) {
+                const vector<int>& da = desc(a);
+                const vector<int>& db = desc(b);
+                return (da.empty() ? INT_MAX : da.front()) < (db.empty() ? INT_MAX : db.front());
+            });
+            if (ch.size() > 1) groups.push_back(&ch);
+        }
+        vector<int> slot(htn->numSubTasks[method], -1);
+        auto fill = [&]() {
+            for (auto& [task, pos] : positions) {
+                for (size_t i = 0; i < pos.size(); i++) slot[pos[i]] = children[task][i];
+            }
+        };
+        fill();
+        if (!consistent(method, slot) && !groups.empty()) {
+            // odometer over the permutations of each group
+            vector<vector<int>> initial;  // the plan-order try, kept for the warning case
+            for (auto* g : groups) {
+                initial.push_back(*g);
+                sort(g->begin(), g->end());
+            }
+            bool found = false;
+            for (long tries = 0; tries < 100000 && !found; tries++) {
+                fill();
+                if (consistent(method, slot)) {
+                    found = true;
+                    break;
+                }
+                size_t g = 0;
+                while (g < groups.size() && !next_permutation(groups[g]->begin(), groups[g]->end())) g++;
+                if (g == groups.size()) break;
+            }
+            if (!found) {
+                for (size_t g = 0; g < groups.size(); g++) *groups[g] = initial[g];
+                fill();
+                out.unmatched++;
+                if (out.unmatchedExamples.size() < 2) {
+                    out.unmatchedExamples.push_back(node.task + " -> " + node.method.substr(0, 80) +
+                                                    " (the plan breaks its ordering)");
+                }
+                continue;
+            }
+        }
+        for (int i = 0; i < htn->numOrderings[method]; i += 2) {
+            const vector<int>& before = desc(slot[htn->ordering[method][i]]);
+            const vector<int>& after = desc(slot[htn->ordering[method][i + 1]]);
+            for (int t : after) out.preds[t].insert(out.preds[t].end(), before.begin(), before.end());
+        }
     }
-
-
-    file.close();
-    return taskMethodCounts;
-}
-
-// Get methods per task (for Stage I) - OLD VERSION, kept for compatibility
-map<int, vector<int>> getMethodsPerTask(Model* htn) {
-    map<int, vector<int>> taskToMethods;
-    for (int m = 0; m < htn->numMethods; m++) {
-        int taskId = htn->decomposedTask[m];
-        taskToMethods[taskId].push_back(m);
+    for (auto& p : out.preds) {
+        sort(p.begin(), p.end());
+        p.erase(unique(p.begin(), p.end()), p.end());
+        out.constraints += p.size();
     }
-    return taskToMethods;
+    if (out.unmatched > 0) {
+        cerr << "WARNING [" << label << "]: " << out.unmatched << " method applications of the plan were not "
+             << "identified in the model (e.g. " << out.unmatchedExamples[0]
+             << "); their ordering constraints are left out" << endl;
+    }
+    return true;
 }
 
 // ============================================================================
@@ -242,7 +391,9 @@ map<int, vector<int>> getMethodsPerTask(Model* htn) {
 // ============================================================================
 
 // Returns log P(N | N^g); linear-space value only used for display
-double computeStage1LogProbability(const map<string, int>& taskMethodCounts, bool verbose = true) {
+// One factor per method application: the paper's product over the multiset Steps(N), so a task
+// decomposed twice (two waits, two dishes that both add water to pot1) counts twice.
+double computeStage1LogProbability(const vector<pair<string, int>>& applied, bool verbose = true) {
     double logProb = 0.0;
     int numCompoundTasks = 0;
 
@@ -252,27 +403,25 @@ double computeStage1LogProbability(const map<string, int>& taskMethodCounts, boo
         cout << endl;
     }
 
-    for (const auto& entry : taskMethodCounts) {
-        string taskName = entry.first;
-        int numMethods = entry.second;
-        double prob = 1.0;
-        if (numMethods == 0) {
-            continue;
-        }
-        prob = 1.0 / numMethods;
-
-        if (verbose) {
-            cout << "  Task: " << taskName
-                 << " | |M(X)| = " << numMethods
-                 << " | P(m|X) = " << prob << endl;
-        }
-
-        logProb += log(prob);
+    map<string, pair<int, int>> perTask;  // task -> (|M(X)|, applications)
+    for (const auto& [taskName, numMethods] : applied) {
+        if (numMethods == 0) continue;
+        perTask[taskName].first = numMethods;
+        perTask[taskName].second++;
+        logProb += log(1.0 / numMethods);
         numCompoundTasks++;
+    }
+    if (verbose) {
+        for (const auto& [taskName, entry] : perTask) {
+            cout << "  Task: " << taskName
+                 << " | |M(X)| = " << entry.first
+                 << " | P(m|X) = " << 1.0 / entry.first
+                 << " | applied " << entry.second << "x" << endl;
+        }
     }
 
     if (verbose) {
-        cout << "\nCompound tasks with methods: " << numCompoundTasks << endl;
+        cout << "\nMethod applications: " << numCompoundTasks << endl;
         cout << "log P(N | N^g) = " << logProb << endl;
         cout << "P(N | N^g) = " << exp(logProb) << endl;
     }
@@ -284,165 +433,131 @@ double computeStage1LogProbability(const map<string, int>& taskMethodCounts, boo
 // STAGE II: EXECUTABLE LINEARIZATION PROBABILITY P(π | N, s_0)
 // ============================================================================
 
-set<pair<int,int>> extractOrderingConstraints(Model* htn, const set<int>* methodFilter = nullptr) {
-    set<pair<int,int>> orderings;
-    
-    for (int m = 0; m < htn->numMethods; m++) {
-        // Skip methods not in the filter if a filter is provided
-        if (methodFilter != nullptr && methodFilter->find(m) == methodFilter->end()) {
+// Distinct actions of the unexecuted steps that have no unexecuted predecessor and whose action is
+// applicable in the state: the paper's A_t (Sec. 3.2), of which |A_t| counts the distinct actions.
+// With steps, the step indices behind them.
+set<int> availableActions(Model* htn, const PlanSteps& s, const vector<char>& done,
+                          const unordered_set<int>& state, vector<int>* steps = nullptr) {
+    set<int> actions;
+    map<int, bool> applicable;
+    for (size_t i = 0; i < s.action.size(); i++) {
+        if (done[i]) continue;
+        bool ready = true;
+        for (int p : s.preds[i]) {
+            if (!done[p]) {
+                ready = false;
+                break;
+            }
+        }
+        if (!ready) continue;
+        auto known = applicable.find(s.action[i]);
+        bool ok = known != applicable.end() ? known->second
+                                            : (applicable[s.action[i]] = isApplicable(htn, state, s.action[i]));
+        if (ok) {
+            actions.insert(s.action[i]);
+            if (steps) steps->push_back(i);
+        }
+    }
+    return actions;
+}
+
+// Depth-first search for a complete linearization of the steps. At each point `rank` lists the
+// candidates, best first (it may leave steps out); a choice after which no step can follow while
+// steps remain is undone and the next candidate tried. Returns the order, or an empty vector when
+// none is found within `budget` expansions. A plan's own order is always a complete
+// linearization, so the search only fails on the budget.
+using Ranker = function<vector<int>(const vector<char>& done, const unordered_set<int>& state,
+                                    const vector<int>& available)>;
+
+vector<int> linearize(Model* htn, const PlanSteps& s, const Ranker& rank, long budget = 200000) {
+    size_t n = s.action.size();
+    vector<char> done(n, 0);
+    struct Frame {
+        unordered_set<int> state;
+        vector<int> candidates;
+        size_t next;
+    };
+    vector<Frame> stack;
+    vector<int> order;
+    auto open = [&](unordered_set<int> state) {
+        vector<int> steps;
+        availableActions(htn, s, done, state, &steps);
+        vector<int> candidates = rank(done, state, steps);
+        stack.push_back({move(state), move(candidates), 0});
+    };
+    unordered_set<int> s0;
+    for (int i = 0; i < htn->s0Size; i++) s0.insert(htn->s0List[i]);
+    open(s0);
+    long expansions = 0;
+    while (!stack.empty()) {
+        if (order.size() == n) return order;
+        if (++expansions > budget) return {};
+        Frame& f = stack.back();
+        if (f.next >= f.candidates.size()) {  // dead end: undo the choice that led here
+            stack.pop_back();
+            if (!order.empty()) {
+                done[order.back()] = 0;
+                order.pop_back();
+            }
             continue;
         }
-        
-        for (int i = 0; i < htn->numOrderings[m]; i += 2) {
-            int beforeIdx = htn->ordering[m][i];
-            int afterIdx = htn->ordering[m][i + 1];
-            int beforeTask = htn->subTasks[m][beforeIdx];
-            int afterTask = htn->subTasks[m][afterIdx];
-            orderings.insert({beforeTask, afterTask});
-        }
+        int step = f.candidates[f.next++];
+        unordered_set<int> state = f.state;
+        applyAction(htn, state, s.action[step]);
+        done[step] = 1;
+        order.push_back(step);
+        open(move(state));
     }
-    
-    // Compute transitive closure
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        set<pair<int,int>> newPairs;
-
-        for (const auto& p1 : orderings) {
-            for (const auto& p2 : orderings) {
-                if (p1.second == p2.first) {
-                    pair<int,int> newPair = {p1.first, p2.second};
-                    if (orderings.find(newPair) == orderings.end()) {
-                        newPairs.insert(newPair);
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        for (const auto& p : newPairs) {
-            orderings.insert(p);
-        }
-    }
-
-    // Constraints are keyed by ground task ID, so a method containing the same
-    // action twice (e.g. roast trout < turn trout < roast trout) aliases both
-    // occurrences into one node, producing self-loops and symmetric pairs after
-    // the closure. Those are artifacts, not real constraints: drop them, or the
-    // availability check blocks both actions forever.
-    set<pair<int,int>> cleaned;
-    int dropped = 0;
-    for (const auto& p : orderings) {
-        if (p.first == p.second) { dropped++; continue; }
-        if (orderings.count({p.second, p.first})) { dropped++; continue; }
-        cleaned.insert(p);
-    }
-    if (dropped > 0) {
-        cerr << "WARNING: dropped " << dropped
-             << " self/symmetric ordering pairs caused by duplicate actions within a method" << endl;
-    }
-
-    return cleaned;
+    return {};
 }
 
-// Distinct action types that are applicable and have no unexecuted predecessor
-set<int> computeAvailableSet(Model* htn, const map<int,int>& remaining,
-                             const unordered_set<int>& state,
-                             const set<pair<int,int>>& orderingConstraints) {
-    set<int> available;
-    for (const auto& rem : remaining) {
-        int taskId = rem.first;
-        if (rem.second <= 0) continue;
-
-        bool hasUnexecutedPredecessor = false;
-        for (const auto& ord : orderingConstraints) {
-            if (ord.second == taskId && ord.first != taskId) {
-                auto it = remaining.find(ord.first);
-                if (it != remaining.end() && it->second > 0) {
-                    hasUnexecutedPredecessor = true;
-                    break;
-                }
-            }
-        }
-
-        if (!hasUnexecutedPredecessor && isApplicable(htn, state, taskId)) {
-            available.insert(taskId);
-        }
+// The available steps ordered by the size of the next available set, smallest first (ties:
+// smaller action id, then earlier step), leaving out steps after which nothing could follow
+vector<int> rankByNextSize(Model* htn, const PlanSteps& s, const vector<char>& done,
+                           const unordered_set<int>& state, const vector<int>& available) {
+    size_t left = count(done.begin(), done.end(), 0);
+    vector<tuple<int, int, int>> scored;  // (next size, action, step)
+    vector<char> after = done;
+    for (int i : available) {
+        unordered_set<int> next = state;
+        applyAction(htn, next, s.action[i]);
+        after[i] = 1;
+        int size = availableActions(htn, s, after, next).size();
+        after[i] = 0;
+        if (size == 0 && left > 1) continue;
+        scored.push_back({size, s.action[i], i});
     }
-    return available;
+    sort(scored.begin(), scored.end());
+    vector<int> out;
+    for (const auto& entry : scored) out.push_back(get<2>(entry));
+    return out;
 }
+
+double computeStage2LogProbability(Model* htn, const PlanSteps& s, const vector<int>& order,
+                                   const string& label, bool verbose);
 
 // Greedy approximation of the MOST PROBABLE linearization of a task network:
-// same action multiset and ordering constraints as the given plan, but at each
-// step the executed action is chosen (1-step lookahead) to keep the next
-// available set as small as possible. The planner's baseline plan is an
-// arbitrary cost-optimal linearization, which for long plans is often among
-// the LEAST probable executions — using it as the denominator argmax proxy
-// produced likelihood ratios > 1 and spurious superset wins at high obs.
-double computeGreedyMaxProbLogProbability(Model* htn, const vector<int>& plan,
-                                          const set<pair<int,int>>& orderingConstraints,
+// same steps and ordering constraints as the given plan, but at each
+// step the executed step is chosen (1-step lookahead) to keep the next
+// available set as small as possible, backtracking from dead ends. The
+// planner's baseline plan is an arbitrary cost-optimal linearization, which for
+// long plans is often among the LEAST probable executions — using it as the
+// denominator argmax proxy produced likelihood ratios > 1 and spurious superset
+// wins at high obs.
+double computeGreedyMaxProbLogProbability(Model* htn, const PlanSteps& s,
                                           const string& label,
                                           bool verbose = true) {
-    unordered_set<int> currentState;
-    for (int i = 0; i < htn->s0Size; i++) {
-        currentState.insert(htn->s0List[i]);
+    vector<int> order = linearize(htn, s, [&](const vector<char>& done, const unordered_set<int>& state,
+                                               const vector<int>& available) {
+        return rankByNextSize(htn, s, done, state, available);
+    });
+    if (order.empty()) {
+        cerr << "WARNING [" << label << "]: no complete greedy linearization found; using the planner's order"
+             << endl;
+        order.resize(s.action.size());
+        iota(order.begin(), order.end(), 0);
     }
-
-    map<int,int> remaining;
-    for (int taskId : plan) {
-        if (taskId >= 0 && taskId < htn->numActions) {
-            remaining[taskId]++;
-        }
-    }
-
-    double logProb = 0.0;
-    size_t steps = plan.size();
-    int emptyAvailableSteps = 0;
-
-    for (size_t t = 0; t < steps; t++) {
-        set<int> available = computeAvailableSet(htn, remaining, currentState, orderingConstraints);
-
-        int applicableCount = available.size();
-        int chosen = -1;
-
-        if (applicableCount == 0) {
-            emptyAvailableSteps++;
-            applicableCount = 1;
-            // deadlocked by constraint noise: force any remaining action
-            for (const auto& rem : remaining) {
-                if (rem.second > 0) { chosen = rem.first; break; }
-            }
-            if (chosen < 0) break; // nothing left at all
-        } else {
-            // 1-step lookahead: pick the available action minimizing the next
-            // available-set size (ties: smaller action id, for determinism)
-            int bestNext = INT_MAX;
-            for (int a : available) {
-                unordered_set<int> nextState = currentState;
-                applyAction(htn, nextState, a);
-                map<int,int>& rem = remaining;
-                rem[a]--;
-                int nextSize = (int)computeAvailableSet(htn, rem, nextState, orderingConstraints).size();
-                rem[a]++;
-                if (nextSize < bestNext) {
-                    bestNext = nextSize;
-                    chosen = a;
-                }
-            }
-        }
-
-        logProb += log(1.0 / applicableCount);
-        applyAction(htn, currentState, chosen);
-        auto it = remaining.find(chosen);
-        if (it != remaining.end() && it->second > 0) {
-            it->second--;
-        }
-    }
-
-    if (emptyAvailableSteps > 0) {
-        cerr << "WARNING [" << label << "]: " << emptyAvailableSteps << "/" << steps
-             << " greedy steps had an empty available set; forced arbitrary choices" << endl;
-    }
+    double logProb = computeStage2LogProbability(htn, s, order, label, false);
 
     if (verbose) {
         cout << "\n=== Greedy max-probability linearization (" << label << ") ===" << endl;
@@ -452,16 +567,14 @@ double computeGreedyMaxProbLogProbability(Model* htn, const vector<int>& plan,
     return logProb;
 }
 
-// Returns log P(π | N, s_0)
-double computeStage2LogProbability(Model* htn, const vector<int>& plan,
-                                const set<pair<int,int>>& orderingConstraints,
-                                const string& label,
-                                bool verbose = true) {
+// Returns log P(π | N, s_0) of the steps executed in the given order
+double computeStage2LogProbability(Model* htn, const PlanSteps& s, const vector<int>& order,
+                                   const string& label, bool verbose = true) {
 
     if (verbose) {
         cout << "\n=== STAGE II: Executable Linearization (" << label << ") ===" << endl;
         cout << "Computing available sets based on ordering constraints" << endl;
-        cout << "Ordering constraints: " << orderingConstraints.size() << endl;
+        cout << "Ordering constraints: " << s.constraints << " ordered step pairs" << endl;
         cout << endl;
     }
 
@@ -471,55 +584,21 @@ double computeStage2LogProbability(Model* htn, const vector<int>& plan,
         currentState.insert(htn->s0List[i]);
     }
 
-    // Plans repeat ground actions (within a method or across dishes), so track
-    // remaining occurrence counts instead of a set — a set would erase an action
-    // after its first occurrence and mis-count every later available set.
-    map<int,int> remaining;
-    for (int taskId : plan) {
-        if (taskId >= 0 && taskId < htn->numActions) {
-            remaining[taskId]++;
-        }
-    }
-
+    vector<char> done(s.action.size(), 0);
     double logProb = 0.0;
     int emptyAvailableSteps = 0;
     int selectedNotAvailableSteps = 0;
 
-    for (size_t t = 0; t < plan.size(); t++) {
-        int selectedAction = plan[t];
+    for (size_t t = 0; t < order.size(); t++) {
+        int step = order[t];
+        int selectedAction = s.action[step];
+        set<int> availableActionsNow = availableActions(htn, s, done, currentState);
 
-        // Find available actions at this step (distinct remaining action types)
-        set<int> availableActions;
-
-        for (const auto& rem : remaining) {
-            int taskId = rem.first;
-            if (rem.second <= 0) continue;
-
-            // Check 1: Minimal w.r.t. partial order (no unexecuted predecessors)
-            bool hasUnexecutedPredecessor = false;
-            for (const auto& ord : orderingConstraints) {
-                if (ord.second == taskId && ord.first != taskId) {
-                    auto it = remaining.find(ord.first);
-                    if (it != remaining.end() && it->second > 0) {
-                        hasUnexecutedPredecessor = true;
-                        break;
-                    }
-                }
-            }
-
-            // Check 2: Applicable in current state
-            bool applicable = isApplicable(htn, currentState, taskId);
-
-            if (!hasUnexecutedPredecessor && applicable) {
-                availableActions.insert(taskId);
-            }
-        }
-
-        int applicableCount = availableActions.size();
+        int applicableCount = availableActionsNow.size();
         if (applicableCount == 0) {
             emptyAvailableSteps++;
             applicableCount = 1; // forced choice; counted and reported below
-        } else if (availableActions.find(selectedAction) == availableActions.end()) {
+        } else if (availableActionsNow.find(selectedAction) == availableActionsNow.end()) {
             selectedNotAvailableSteps++;
         }
 
@@ -532,20 +611,17 @@ double computeStage2LogProbability(Model* htn, const vector<int>& plan,
                  << " | P = " << scientific << stepProb << endl;
         }
 
-        // Execute the action
+        // Execute the step
         applyAction(htn, currentState, selectedAction);
-        auto it = remaining.find(selectedAction);
-        if (it != remaining.end() && it->second > 0) {
-            it->second--;
-        }
+        done[step] = 1;
     }
 
     if (emptyAvailableSteps > 0) {
-        cerr << "WARNING [" << label << "]: " << emptyAvailableSteps << "/" << plan.size()
+        cerr << "WARNING [" << label << "]: " << emptyAvailableSteps << "/" << order.size()
              << " steps had an empty available set (ordering or state mismatch); treated as forced choices" << endl;
     }
     if (selectedNotAvailableSteps > 0) {
-        cerr << "WARNING [" << label << "]: " << selectedNotAvailableSteps << "/" << plan.size()
+        cerr << "WARNING [" << label << "]: " << selectedNotAvailableSteps << "/" << order.size()
              << " executed actions were not in the computed available set (model mismatch)" << endl;
     }
 
@@ -709,152 +785,99 @@ vector<int> parseObservationFile(const string& obsFile, Model* htn, int limit) {
 }
 
 // Tier 3 (partial observability): rebuild the observation-consistent plan into
-// each hypothesis's MOST FAVORABLE valid execution — observed actions stay in
-// observation order, scheduled as early as possible; unobserved actions are
+// each hypothesis's MOST FAVORABLE valid execution — observed steps stay in
+// observation order, scheduled as early as possible; unobserved steps are
 // deferred past the last observation whenever ordering constraints and
 // executability allow. The planner's plan interleaves unobserved actions
 // arbitrarily, which forces them to be scored as sensor misses (×(1-p_det))
 // even when a valid deferred placement would let them be "not executed yet".
-// Returns the rearranged plan, or the original plan on any failure (with a
-// warning), so behaviour degrades to the previous semantics rather than
-// corrupting the result.
-vector<int> rearrangeMostFavorablePlacement(Model* htn, const vector<int>& plan,
+// The observed steps are those of the leftmost embedding of the observations
+// into the plan. The search backtracks from dead ends; it returns the new order
+// of the steps, or the planner's order on any failure (with a warning), so
+// behaviour degrades to the previous semantics rather than corrupting the result.
+vector<int> rearrangeMostFavorablePlacement(Model* htn, const PlanSteps& s,
                                             const vector<int>& observations,
-                                            const set<pair<int,int>>& orderingConstraints,
                                             int* unobsBeforeLastObs_orig,
                                             int* unobsBeforeLastObs_new) {
-    size_t n = plan.size();
+    size_t n = s.action.size();
     size_t m = observations.size();
+    vector<int> planOrder(n);
+    iota(planOrder.begin(), planOrder.end(), 0);
 
-    // Occurrence bookkeeping per action id: how many occurrences of this id
-    // must be scheduled as observed (in observation order) vs unobserved.
-    map<int,int> remainingObs, remainingUnobs, remainingTotal;
-    for (int a : plan) remainingTotal[a]++;
-    {
-        // leftmost embedding of observations into the plan determines the
-        // observed-occurrence multiset
-        map<int,int> tmp = remainingTotal;
-        size_t oi = 0;
-        for (size_t i = 0; i < n && oi < m; i++) {
-            if (plan[i] == observations[oi]) oi++;
+    // the observed step of each observation: leftmost embedding into the plan
+    vector<int> observedStep;
+    vector<char> isObserved(n, 0);
+    for (size_t i = 0; i < n && observedStep.size() < m; i++) {
+        if (s.action[i] == observations[observedStep.size()]) {
+            observedStep.push_back(i);
+            isObserved[i] = 1;
         }
-        if (oi < m) {
-            cerr << "WARNING [tier3]: observations are not a subsequence of the numerator plan; "
-                 << "keeping the planner's placement" << endl;
-            return plan;
-        }
-        for (size_t j = 0; j < m; j++) remainingObs[observations[j]]++;
-        for (const auto& e : remainingTotal) {
-            remainingUnobs[e.first] = e.second - (remainingObs.count(e.first) ? remainingObs[e.first] : 0);
-            if (remainingUnobs[e.first] < 0) {
-                cerr << "WARNING [tier3]: observation multiset exceeds plan multiset; "
-                     << "keeping the planner's placement" << endl;
-                return plan;
-            }
-        }
+    }
+    if (observedStep.size() < m) {
+        cerr << "WARNING [tier3]: observations are not a subsequence of the numerator plan; "
+             << "keeping the planner's placement" << endl;
+        return planOrder;
     }
 
     // diagnostic: unobserved actions before the last observed action, original
     if (unobsBeforeLastObs_orig) {
-        size_t oi = 0, lastObsPos = 0;
-        for (size_t i = 0; i < n && oi < m; i++) {
-            if (plan[i] == observations[oi]) { oi++; lastObsPos = i; }
-        }
-        *unobsBeforeLastObs_orig = (int)lastObsPos + 1 - (int)m;
+        *unobsBeforeLastObs_orig = m ? observedStep.back() + 1 - (int)m : 0;
     }
 
-    unordered_set<int> state;
-    for (int i = 0; i < htn->s0Size; i++) state.insert(htn->s0List[i]);
-
-    vector<int> result;
-    result.reserve(n);
-    size_t obsPtr = 0;
-
-    for (size_t step = 0; step < n; step++) {
-        set<int> available = computeAvailableSet(htn, remainingTotal, state, orderingConstraints);
-        if (available.empty()) {
-            cerr << "WARNING [tier3]: rearrangement deadlocked at step " << step
-                 << "; keeping the planner's placement" << endl;
-            return plan;
+    // the steps that must come before an observed step (transitively)
+    map<int, set<int>> ancestorsOf;
+    auto ancestors = [&](int step) -> const set<int>& {
+        auto known = ancestorsOf.find(step);
+        if (known != ancestorsOf.end()) return known->second;
+        set<int> seen;
+        vector<int> stack(s.preds[step].begin(), s.preds[step].end());
+        while (!stack.empty()) {
+            int p = stack.back();
+            stack.pop_back();
+            if (seen.insert(p).second) stack.insert(stack.end(), s.preds[p].begin(), s.preds[p].end());
         }
+        return ancestorsOf[step] = seen;
+    };
 
-        int chosen = -1;
-        bool asObserved = false;
-
-        if (obsPtr < m && available.count(observations[obsPtr]) &&
-            remainingObs[observations[obsPtr]] > 0) {
-            // schedule the next observed action as early as possible
-            chosen = observations[obsPtr];
-            asObserved = true;
-        } else if (obsPtr < m) {
-            // must unblock the next observation: schedule an unobserved action,
-            // preferring a known ordering-predecessor of it
-            int target = observations[obsPtr];
-            for (int a : available) {
-                if (remainingUnobs[a] > 0 && orderingConstraints.count({a, target})) {
-                    chosen = a; break;
-                }
-            }
-            if (chosen < 0) {
-                for (int a : available) {
-                    if (remainingUnobs[a] > 0) { chosen = a; break; }
-                }
-            }
-            if (chosen < 0) {
-                cerr << "WARNING [tier3]: only out-of-order observed occurrences available; "
-                     << "keeping the planner's placement" << endl;
-                return plan;
-            }
-        } else {
+    vector<int> result = linearize(htn, s, [&](const vector<char>& done, const unordered_set<int>& state,
+                                                const vector<int>& available) {
+        size_t obsPtr = 0;  // observed steps run in order, so the done ones are a prefix
+        while (obsPtr < m && done[observedStep[obsPtr]]) obsPtr++;
+        if (obsPtr == m) {
             // observations all placed: schedule the deferred tail, preferring
             // choices that keep the next available set small (probable tail)
-            int bestNext = INT_MAX;
-            for (int a : available) {
-                if (remainingTotal[a] <= 0) continue;
-                unordered_set<int> ns = state;
-                applyAction(htn, ns, a);
-                remainingTotal[a]--;
-                int sz = (int)computeAvailableSet(htn, remainingTotal, ns, orderingConstraints).size();
-                remainingTotal[a]++;
-                if (sz < bestNext) { bestNext = sz; chosen = a; }
-            }
+            return rankByNextSize(htn, s, done, state, available);
         }
-
-        if (chosen < 0) {
-            cerr << "WARNING [tier3]: no schedulable action at step " << step
-                 << "; keeping the planner's placement" << endl;
-            return plan;
-        }
-
-        result.push_back(chosen);
-        applyAction(htn, state, chosen);
-        remainingTotal[chosen]--;
-        if (asObserved) { remainingObs[chosen]--; obsPtr++; }
-        else if (remainingUnobs[chosen] > 0) remainingUnobs[chosen]--;
-        else if (remainingObs[chosen] > 0) {
-            // consumed an occurrence reserved for a (later) observation of the
-            // same id — the leftmost re-matching below still validates this
-            remainingObs[chosen]--;
-        }
-    }
-
-    if (obsPtr < m) {
-        cerr << "WARNING [tier3]: rearranged plan dropped observations; "
-             << "keeping the planner's placement" << endl;
-        return plan;
+        // schedule the next observed step as early as possible; else an
+        // unobserved step, preferring one the observed step has to wait for
+        int target = observedStep[obsPtr];
+        const set<int>& needed = ancestors(target);
+        vector<int> sorted = available;
+        sort(sorted.begin(), sorted.end(), [&](int a, int b) {
+            return s.action[a] != s.action[b] ? s.action[a] < s.action[b] : a < b;
+        });
+        vector<int> out;
+        if (find(sorted.begin(), sorted.end(), target) != sorted.end()) out.push_back(target);
+        for (int i : sorted) if (!isObserved[i] && needed.count(i)) out.push_back(i);
+        for (int i : sorted) if (!isObserved[i] && !needed.count(i)) out.push_back(i);
+        return out;
+    });
+    if (result.empty()) {
+        cerr << "WARNING [tier3]: no rearrangement found; keeping the planner's placement" << endl;
+        return planOrder;
     }
 
     if (unobsBeforeLastObs_new) {
         size_t oi = 0, lastObsPos = 0;
         for (size_t i = 0; i < result.size() && oi < m; i++) {
-            if (result[i] == observations[oi]) { oi++; lastObsPos = i; }
+            if (s.action[result[i]] == observations[oi]) { oi++; lastObsPos = i; }
         }
         if (oi < m) {
             cerr << "WARNING [tier3]: verification re-embedding failed; "
                  << "keeping the planner's placement" << endl;
-            return plan;
+            return planOrder;
         }
-        *unobsBeforeLastObs_new = (int)lastObsPos + 1 - (int)m;
+        *unobsBeforeLastObs_new = m ? (int)lastObsPos + 1 - (int)m : 0;
     }
 
     return result;
@@ -910,71 +933,38 @@ int main(int argc, char* argv[]) {
     Model* htn = new Model();
     htn->read(modelFile);
     
-    // Parse observation plan (π^+)
-    vector<string> obsPlanStrings = parsePlanFromLog(observationLogFile);
-    if (obsPlanStrings.empty()) {
+    // Parse both plans: their steps and decomposition trees. Fail loudly on
+    // unmapped action names: silently dropping them shifts the plan, corrupting
+    // every stage's result without any visible symptom. "__"-prefixed names are
+    // technical compiler artifacts (method-precondition markers etc.): zero-cost,
+    // effect-free, with grounding-specific names. They are projected out of BOTH
+    // plans unconditionally — scoring them as decision steps in one plan but not
+    // the other (they rarely map across groundings) would asymmetrically deflate
+    // that plan's probability.
+    PlanLog obsLog = parsePlanLog(observationLogFile);
+    if (obsLog.stepIds.empty()) {
         cerr << "Error: No plan found in observation log file" << endl;
         return 1;
     }
-    
-    // Fail loudly on unmapped action names: silently dropping them shifts the
-    // plan, corrupting every stage's result without any visible symptom.
-    // "__"-prefixed names are technical compiler artifacts (method-precondition
-    // markers etc.): zero-cost, effect-free, with grounding-specific names.
-    // They are projected out of BOTH plans unconditionally — scoring them as
-    // decision steps in one plan but not the other (they rarely map across
-    // groundings) would asymmetrically deflate that plan's probability.
-    int obsTechnical = 0;
-    vector<int> obsPlan;
-    for (const string& actionStr : obsPlanStrings) {
-        if (actionStr.rfind("__", 0) == 0) {
-            obsTechnical++;
-            continue;
-        }
-        int actionId = findTaskId(htn, actionStr);
-        if (actionId < 0) {
-            cerr << "ERROR: action \"" << actionStr
-                 << "\" from observation plan log not found in model" << endl;
-            return 2;
-        }
-        if (actionId >= htn->numActions) {
-            cerr << "ERROR: \"" << actionStr << "\" from observation plan log is not a primitive action" << endl;
-            return 2;
-        }
-        obsPlan.push_back(actionId);
-    }
-
-    // Parse baseline plan (π_base)
-    vector<string> basePlanStrings = parsePlanFromLog(baselineLogFile);
-    if (basePlanStrings.empty()) {
+    PlanLog baseLog = parsePlanLog(baselineLogFile);
+    if (baseLog.stepIds.empty()) {
         cerr << "Error: No plan found in baseline log file" << endl;
         return 1;
     }
+    // Keep the two plans' constraints separate: pooling them lets the baseline's
+    // ordering constraints leak into scoring the observed plan and vice versa.
+    PlanSteps obsSteps, baseSteps;
+    if (!buildPlanSteps(htn, obsLog, "observation", obsSteps)) return 2;
+    if (!buildPlanSteps(htn, baseLog, "baseline", baseSteps)) return 2;
+    const vector<int>& obsPlan = obsSteps.action;
+    vector<int> obsOrder(obsPlan.size()), baseOrder(baseSteps.action.size());
+    for (size_t i = 0; i < obsOrder.size(); i++) obsOrder[i] = i;
+    for (size_t i = 0; i < baseOrder.size(); i++) baseOrder[i] = i;
 
-    int baseTechnical = 0;
-    vector<int> basePlan;
-    for (const string& actionStr : basePlanStrings) {
-        if (actionStr.rfind("__", 0) == 0) {
-            baseTechnical++;
-            continue;
-        }
-        int actionId = findTaskId(htn, actionStr);
-        if (actionId < 0) {
-            cerr << "ERROR: action \"" << actionStr
-                 << "\" from baseline plan log not found in model" << endl;
-            return 2;
-        }
-        if (actionId >= htn->numActions) {
-            cerr << "ERROR: \"" << actionStr << "\" from baseline plan log is not a primitive action" << endl;
-            return 2;
-        }
-        basePlan.push_back(actionId);
-    }
-    
     cout << "\nObservation plan (π^+): " << obsPlan.size() << " actions"
-         << " (projected out " << obsTechnical << " technical)" << endl;
-    cout << "Baseline plan (π_base): " << basePlan.size() << " actions"
-         << " (projected out " << baseTechnical << " technical)" << endl;
+         << " (projected out " << obsSteps.technical << " technical)" << endl;
+    cout << "Baseline plan (π_base): " << baseSteps.action.size() << " actions"
+         << " (projected out " << baseSteps.technical << " technical)" << endl;
     
     // Prepare observations
     vector<int> observations;
@@ -997,19 +987,10 @@ int main(int argc, char* argv[]) {
         }
         cout << "Using " << numObservations << " observations (plan prefix)" << endl;
     }
-    
-    // Parse decomposition trees to get task-method counts and track used methods.
-    // Keep the two plans' method sets separate: pooling them lets the baseline's
-    // ordering constraints leak into scoring the observed plan and vice versa.
-    set<int> obsUsedMethodIds;
-    set<int> baseUsedMethodIds;
-    DecompositionMatch obsMatch, baseMatch;
-    map<string, int> obsTaskMethodCounts =
-        parseDecompositionTreeFromLog(observationLogFile, htn, &obsUsedMethodIds, &obsMatch);
-    map<string, int> baseTaskMethodCounts =
-        parseDecompositionTreeFromLog(baselineLogFile, htn, &baseUsedMethodIds, &baseMatch);
 
     // Machine-readable: decomposition steps of each plan found in the model (found/steps).
+    const DecompositionMatch& obsMatch = obsSteps.match;
+    const DecompositionMatch& baseMatch = baseSteps.match;
     cout << "DECOMPOSITION_MATCH observation=" << obsMatch.found << "/" << obsMatch.steps
          << " baseline=" << baseMatch.found << "/" << baseMatch.steps << endl;
     for (const auto& [label, m] : {make_pair(string("observation"), &obsMatch),
@@ -1022,25 +1003,34 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    cout << "Extracting ordering constraints (observation plan: " << obsUsedMethodIds.size()
-         << " methods, baseline plan: " << baseUsedMethodIds.size()
-         << " methods, out of " << htn->numMethods << " total)..." << endl;
-    set<pair<int,int>> obsOrderingConstraints = extractOrderingConstraints(htn, &obsUsedMethodIds);
-    set<pair<int,int>> baseOrderingConstraints = extractOrderingConstraints(htn, &baseUsedMethodIds);
-    cout << "Extraction complete. Observation plan: " << obsOrderingConstraints.size()
-         << " constraints, baseline plan: " << baseOrderingConstraints.size() << " constraints." << endl;
+    // Ordering constraints come from each plan's own decomposition, step by step
+    cout << "Ordering constraints from the decomposition trees: observation plan " << obsSteps.constraints
+         << " ordered step pairs (" << obsSteps.applied.size() << " method applications), baseline plan "
+         << baseSteps.constraints << " (" << baseSteps.applied.size() << ")" << endl;
+
+    // The tiers (added 2026-08-25) push the two plans toward the most probable
+    // executions the estimate is defined with (paper, Sec. 3.4): Tier 3 reorders
+    // the observation plan, Tier 2 also scores the baseline's steps in a greedy
+    // order, Tier 1 floors the denominator at the numerator's Stage I + II. The
+    // paper (Sec. 4.1) scores the planner's two plans as they are. Since
+    // 2026-12-02 Tiers 2 and 3 are off unless LIKELIHOOD_TIERS=1; Tier 1 always
+    // applies.
+    const char* tiersEnv = getenv("LIKELIHOOD_TIERS");
+    bool tiers = tiersEnv != nullptr && string(tiersEnv) == "1";
+    cout << "Tiers 2 and 3: " << (tiers ? "on (LIKELIHOOD_TIERS=1)" : "off (the planner's plans are scored as they are)")
+         << endl;
 
     // Tier 3: under partial observability, replace the planner's arbitrary
     // placement of unobserved actions with the hypothesis's most favorable
     // valid placement (defer past the last observation where possible)
-    if (!fullObservability && !obsFile.empty()) {
+    if (tiers && !fullObservability && !obsFile.empty()) {
         int beforeOrig = -1, beforeNew = -1;
-        vector<int> rearranged = rearrangeMostFavorablePlacement(
-            htn, obsPlan, observations, obsOrderingConstraints, &beforeOrig, &beforeNew);
+        obsOrder = rearrangeMostFavorablePlacement(htn, obsSteps, observations, &beforeOrig, &beforeNew);
         cout << "TIER3_PLACEMENT unobs_before_last_obs_orig=" << beforeOrig
              << " rearranged=" << beforeNew << endl;
-        obsPlan = rearranged;
     }
+    vector<int> obsExecuted;
+    for (int i : obsOrder) obsExecuted.push_back(obsPlan[i]);
 
     // ========================================================================
     // STEP 1: COMPUTE NUMERATOR P̃(ô, π^+, N^+ | N^g, s_0)
@@ -1049,9 +1039,9 @@ int main(int argc, char* argv[]) {
     cout << "\n" << string(60, '=') << endl;
     cout << "STEP 1: Numerator - Observation-Consistent Execution" << endl;
     cout << string(60, '=') << endl;
-    double obs_stage1_log = computeStage1LogProbability(obsTaskMethodCounts, true);
-    double obs_stage2_log = computeStage2LogProbability(htn, obsPlan, obsOrderingConstraints, "numerator", true);
-    double obs_stage3_log = computeStage3LogProbability(observations, obsPlan, fullObservability, pDet, htn, true);
+    double obs_stage1_log = computeStage1LogProbability(obsSteps.applied, true);
+    double obs_stage2_log = computeStage2LogProbability(htn, obsSteps, obsOrder, "numerator", true);
+    double obs_stage3_log = computeStage3LogProbability(observations, obsExecuted, fullObservability, pDet, htn, true);
 
     double log_numerator = obs_stage1_log + obs_stage2_log + obs_stage3_log;
 
@@ -1065,14 +1055,17 @@ int main(int argc, char* argv[]) {
     cout << "STEP 2: Denominator - Baseline Unconstrained Execution" << endl;
     cout << string(60, '=') << endl;
 
-    // Use pre-parsed baseline task-method counts
-    double base_stage1_log = computeStage1LogProbability(baseTaskMethodCounts, true);
-    double base_stage2_planner_log = computeStage2LogProbability(htn, basePlan, baseOrderingConstraints, "denominator", true);
-    // Tier 2: the denominator is defined as the MOST PROBABLE unconstrained
-    // execution; approximate its linearization greedily instead of trusting the
-    // planner's arbitrary cost-optimal one, and keep whichever scores higher.
-    double base_stage2_greedy_log = computeGreedyMaxProbLogProbability(htn, basePlan, baseOrderingConstraints, "denominator-greedy", true);
-    double base_stage2_log = max(base_stage2_planner_log, base_stage2_greedy_log);
+    double base_stage1_log = computeStage1LogProbability(baseSteps.applied, true);
+    double base_stage2_planner_log = computeStage2LogProbability(htn, baseSteps, baseOrder, "denominator", true);
+    double base_stage2_log = base_stage2_planner_log;
+    double base_stage2_greedy_log = NAN;
+    if (tiers) {
+        // Tier 2: the denominator is defined as the MOST PROBABLE unconstrained
+        // execution; approximate its linearization greedily instead of trusting the
+        // planner's arbitrary cost-optimal one, and keep whichever scores higher.
+        base_stage2_greedy_log = computeGreedyMaxProbLogProbability(htn, baseSteps, "denominator-greedy", true);
+        base_stage2_log = max(base_stage2_planner_log, base_stage2_greedy_log);
+    }
 
     double log_denominator = base_stage1_log + base_stage2_log;
 
@@ -1080,21 +1073,25 @@ int main(int argc, char* argv[]) {
     // unconstrained executions the denominator maximizes over, so the
     // denominator can never be smaller than the numerator without Stage III.
     // This guarantees P̂ = exp(numerator - denominator) * StageIII <= 1.
-    // A positive margin means the greedy argmax proxy failed to dominate the
+    // A positive margin means the baseline proxy failed to dominate the
     // observed execution — reported machine-readably to quantify proxy quality.
     double obs_execution_log = obs_stage1_log + obs_stage2_log;
     double clamp_margin = obs_execution_log - log_denominator;
     cout << "TIER1_CLAMP " << (clamp_margin > 0 ? 1 : 0) << " "
          << fixed << setprecision(6) << clamp_margin << endl;
     if (clamp_margin > 0) {
-        cout << "Note: observation-consistent execution outscores both denominator" << endl;
-        cout << "linearizations; clamping denominator to it (ratio <= 1 invariant)." << endl;
+        cout << "Note: observation-consistent execution outscores the baseline" << endl;
+        cout << "execution; clamping denominator to it (ratio <= 1 invariant)." << endl;
         log_denominator = obs_execution_log;
     }
 
-    cout << "\nDenominator: log P̃(N*, π* | N^g, s_0) = " << scientific << log_denominator
-         << "  (planner: " << base_stage2_planner_log
-         << ", greedy: " << base_stage2_greedy_log << ")" << endl;
+    cout << "\nDenominator: log P̃(N*, π* | N^g, s_0) = " << scientific << log_denominator;
+    if (tiers) {
+        cout << "  (planner: " << base_stage2_planner_log << ", greedy: " << base_stage2_greedy_log << ")";
+    } else {
+        cout << "  (the planner's baseline plan)";
+    }
+    cout << endl;
 
     // ========================================================================
     // STEP 3: COMPUTE NORMALIZED LIKELIHOOD (in log space)

@@ -60,8 +60,60 @@ P̂(ô | N^g, s_0)  ≈  P̃(ô, π⁺, N⁺ | N^g, s_0) / P̃(N_base, π_base |
 
 This captures the cost-difference intuition in probability space: a goal is
 likely when explaining the observations costs it little probability mass relative
-to what it would have done anyway. The denominator is floored at the numerator so
-that `P̂ ≤ 1`, and all arithmetic is carried in log space.
+to what it would have done anyway. Both plans are scored in the order the planner returned
+them, as in the paper (Sec. 4.1). The denominator is floored at the numerator's Stage I + II
+(the observation-consistent execution is itself an unconstrained execution), so `P̂ ≤ 1`, and
+all arithmetic is carried in log space.
+
+Two more adjustments, which move the plans toward the most probable executions the estimate is
+defined with, are off by default since 2026-12-02; `LIKELIHOOD_TIERS=1` in the environment
+switches them on:
+
+- Tier 2: the denominator also scores the baseline plan's steps in a greedy order (at each
+  point the step that leaves the fewest steps available next) and keeps the better of the
+  two orders;
+- Tier 3 (partial observability): before scoring, the observation-consistent plan's unobserved
+  steps are moved after the last observation wherever the ordering and the state allow.
+
+The floor itself is Tier 1 and always applies.
+
+### Plan steps, not action names
+
+Stage II follows the paper's primitive network `N = <L, α, ≺>` (Sec. 3.2): one node per plan
+step, ordered as the methods the plan applied order their subtasks. The estimator reads each
+plan's decomposition tree from the planner log, identifies the ground method of every
+application (by task, method name and the tasks of its children, since ground methods of one
+name differ in the variables their task does not bind), and attaches each ordering of that
+method to the plan steps below the two subtasks. A step is available when its predecessor
+steps have run and its action is applicable; `|A_t|` counts the distinct actions of the
+available steps.
+
+Versions before 2026-12-01 keyed the ordering constraints by ground task name instead:
+
+- an ordering between two abstract subtasks constrained no step, since no plan step carries
+  an abstract task's name. In a domain where every action sits under an abstract task (the
+  multi-agent `ma_bench` Kitchen wraps each in `assign-<action>`), Stage II saw no ordering
+  at all;
+- repeated actions shared their constraints. When two dishes use one pot after the other, the
+  plan has two steps `claim[pot1]`, and the first `release[pot1]` counted as blocked until the
+  second claim had run (the "model mismatch" warnings). Repeats within one method gave
+  self-loops, which were dropped with a warning.
+
+Stage I likewise multiplies one factor per method application, the paper's multiset
+`Steps(N)`; before, a task decomposed several times counted once. When switched on, the greedy
+order of Tier 2 and the placement of Tier 3 search with backtracking: a choice after which no
+step can follow is undone. Before, the greedy preferred such dead ends (their next available
+set is the smallest possible, empty) and then forced arbitrary steps at probability 1. When
+the search exhausts its budget (200,000 expansions), the planner's own order is used, with a
+warning.
+
+Effect on this repository's examples:
+
+| Example | Before 2026-12-01 | Plan steps (Tiers 2 and 3 on) | Default since 2026-12-02 (Tiers 2 and 3 off) |
+|---|---|---|---|
+| kitchen-100 p-0003, 8 observations, k = 3: hypothesis-1 / -182 / -181 | −4.91 / −3.14 / −3.22 | unchanged | −3.00 / −3.14 / −3.22: hypothesis-1 moves from third to first |
+| monroe-100 p-0035 | −2.89 | −1.79 (Stage II of both plans from −4.28 and −3.18 to −0.69; the old version dropped 9 self/symmetric pairs) | −1.79 |
+| monroe-100 p-0033 | −16.28 | −13.10 | −13.10 |
 
 ### Which baseline plan
 
@@ -219,10 +271,15 @@ observability.
 
 `alpha` is the Stage I inverse temperature (default `1.0`), `full_obs` is `1`/`0`,
 and `p_det` is the per-step detection probability used by Stage III. The result is
-printed on a machine-readable `LIKELIHOOD_RESULT` line.
+printed on machine-readable `LIKELIHOOD_RESULT` and `LOG_LIKELIHOOD_RESULT` lines.
+`LIKELIHOOD_TIERS=1` in the environment switches on Tiers 2 and 3 (see
+[Normalization against a baseline](#normalization-against-a-baseline)); a line
+`TIER1_CLAMP 0|1 <margin>` reports whether the floor applied.
 
 The estimator finds each plan's decomposition steps in `model.psas` by task and method
-name. A line `DECOMPOSITION_MATCH observation=found/steps baseline=found/steps` reports how
+name, and the ground method of each by the tasks of its children (see
+[Plan steps, not action names](#plan-steps-not-action-names)). A line
+`DECOMPOSITION_MATCH observation=found/steps baseline=found/steps` reports how
 many it found, and a warning goes to stderr when some are missing: those steps then add no
 Stage I factor and no ordering constraints, so the plan scores as less probable than it is.
 This happens when a plan is scored in another grounded model than the one it was solved in,
@@ -353,7 +410,11 @@ have narrowed it to near a single candidate.
 Recognition accuracy comes at a runtime cost: roughly 23.9 s per instance against
 5.1 s for the baseline.
 
-See the paper for the full protocol and per-decile results.
+See the paper for the full protocol and per-decile results. These results were produced with
+the estimator as it was before 2026-12-01: ordering constraints keyed by task names, Stage I
+counting each task once, and Tiers 1–3 on (see
+[Plan steps, not action names](#plan-steps-not-action-names)). They have not been recomputed
+with the current version.
 
 ## Citation
 
